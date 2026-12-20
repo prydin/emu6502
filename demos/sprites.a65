@@ -15,6 +15,11 @@ YINITH  .EQ     265 * 200 / 2
 SPRSTART .EQ    ((>SPRITE << 8) + <SPRITE) >> 6
 SPREND   .EQ    SPRSTART + 30 ; 30 rotations
 
+        ; Sound
+BSTART  .EQ     $14     ; Starting pitch of a boink, about 300 Hz
+BTOP    .EQ     $50     ; Where it stops rising, about 1200 Hz
+BSLIDE  .EQ     2       ; How fast it rises each frame
+
         ; Zero page variables
 VX      .EQ     $B2
 VY      .EQ     $B4
@@ -22,6 +27,7 @@ XPOS    .EQ     $B6
 YPOS    .EQ     $B9
 
 VIC     .EQ     $D000
+SID     .EQ     $D400
 SPTRS   .EQ     $07f8
 
         ; Randomize velocities
@@ -75,6 +81,7 @@ LOADSP  STA     SPTRS,X
         STA     $0314
         LDA     #>FRAME
         STA     $0315
+        JSR     SNDINIT     ; Prepare the SID for boinks
         CLI                 ; Enable IRQ
         RTS
 
@@ -86,6 +93,7 @@ FRAME   BIT     VIC+$19     ; Is it for us?
 DOIRQ   STA     ASAVE       ; Save registers
         STX     XSAVE
         STY     YSAVE
+        JSR     SNDTICK     ; Bend the pitch of the boinks
 
         ; Rotate sprites
         LDX     #$00
@@ -129,6 +137,7 @@ NXTSPRT LDA     X0,X        ; Load temporary X position variable
         LDA     YPOS+1       ; Check if we've passed the lower bound
         CMP     #230
         BCC     HBOUNCE
+        JSR     BOINK       ; Hit the floor
 
         ; Calculate lost momentum in bounce. 1/8 of the momentum is lost in each bounce
         ; This can be expressed as:
@@ -190,7 +199,8 @@ LBOUNCE LDA     XPOS+2      ; Handle left edge
         ; Calculate lost momentum in bounce. 1/8 of the momentum is lost in each bounce
         ; This can be expressed as:
         ; v * 7/8 = x - (v/8) = v - (v >> 3)
-DOHBNC  LDA     VX
+DOHBNC  JSR     WBOINK      ; Hit a wall
+        LDA     VX
         STA     TEMP1
         LDA     VX+1
         STA     TEMP2
@@ -321,6 +331,93 @@ NEWVELO JSR     RND8
         STA     VY+1
         RTS
 
+        ; Sound effects. Each boink is a triangle wave sliding up in pitch. The three voices
+        ; take turns, so that a new boink doesn't cut off the one before it.
+
+        ; Set volume and envelopes. Short attack, longer decay, no sustain.
+SNDINIT LDA     #$0F
+        STA     SID+$18
+        LDX     #$02
+SINIT   LDY     VOFFS,X
+        LDA     #$09
+        STA     SID+$05,Y
+        LDA     #$00
+        STA     SID+$06,Y
+        DEX
+        BPL     SINIT
+        RTS
+
+        ; Boink at a wall, but only if the sprite just got there. One that is stuck in the
+        ; wall bounces back and forth every frame, and that shouldn't make a buzz.
+WBOINK  LDA     XPOS+2
+        BNE     WRIGHT
+        LDA     VX+1        ; Left wall. Moving left?
+        BPL     WNONE
+        JSR     WPREV       ; Where was it one frame ago?
+        BCS     BOINK       ; Far to the right
+        CMP     #30
+        BCS     BOINK       ; Outside the wall
+WNONE   RTS
+WRIGHT  LDA     VX+1        ; Right wall. Moving right?
+        BMI     WNONE
+        JSR     WPREV       ; Where was it one frame ago?
+        BCC     BOINK       ; Far to the left
+        CMP     #82
+        BCC     BOINK       ; Outside the wall
+        RTS
+
+        ; Position one frame ago (XPOS - VX). Returns the middle byte in A, and carry
+        ; set if the top byte is the same as now.
+WPREV   SEC
+        LDA     XPOS
+        SBC     VX
+        LDA     XPOS+1
+        SBC     VX+1
+        RTS
+
+        ; Start a boink on the next voice. All registers except A are preserved.
+BOINK   TXA
+        PHA
+        TYA
+        PHA
+        LDX     BVOICE
+        LDY     VOFFS,X
+        LDA     #$10        ; Gate off to restart the envelope
+        STA     SID+$04,Y
+        LDA     #BSTART     ; Starting pitch
+        STA     BPITCH,X
+        STA     SID+$01,Y
+        LDA     #$11        ; Triangle wave, gate on
+        STA     SID+$04,Y
+        INX                 ; Next voice
+        CPX     #$03
+        BNE     BSAVE
+        LDX     #$00
+BSAVE   STX     BVOICE
+        PLA
+        TAY
+        PLA
+        TAX
+        RTS
+
+        ; Called once per frame. Raises the pitch of all voices that are playing.
+SNDTICK LDX     #$02
+TICK    LDA     BPITCH,X
+        BEQ     NEXTV       ; Done with this one
+        CLC
+        ADC     #BSLIDE
+        CMP     #BTOP
+        BCC     SETP
+        LDA     #$00        ; Reached the top. Stay there while the sound fades
+        STA     BPITCH,X
+        BEQ     NEXTV
+SETP    STA     BPITCH,X
+        LDY     VOFFS,X
+        STA     SID+$01,Y
+NEXTV   DEX
+        BPL     TICK
+        RTS
+
         .INCLUDE    demos/random.a65
 
 ; Temporary variables
@@ -368,6 +465,11 @@ VY6     .DW     $0000
 VY7     .DW     $0000
 
 HIMASK  .DB      $01, $01, $02, $02, $04, $04, $08, $08, $10, $10, $20, $20, $40, $40, $80, $80
+
+; Sound variables
+BVOICE  .DB     0               ; Voice to use for the next boink
+BPITCH  .DB     0, 0, 0         ; Current pitch (high byte) of each voice. Zero when done
+VOFFS   .DB     $00, $07, $0E   ; Offset of each voice's registers
 
         .ALIGN  64
 SPRITE
