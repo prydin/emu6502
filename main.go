@@ -46,6 +46,9 @@ var mute = flag.Bool("mute", false, "turn off sound")
 var PalFPS = 50.125
 var PalFrameTime = time.Duration((1 / PalFPS) * 1e9)
 
+// If we're further behind than this, e.g. after the computer was suspended, we don't try to catch up
+const maxCatchUp = 100 * time.Millisecond
+
 func main() {
 	flag.Parse()
 	if *sidModel != 6581 && *sidModel != 8580 {
@@ -113,21 +116,22 @@ func main() {
 		//c64.cpu.Trace = true
 		c64.Cpu.Reset()
 
-		var lastVSynch time.Time
+		var nextFrame time.Time
 		n := 0
 		for {
 			if c64.Vic.IsVSynch() {
 				now := time.Now()
-				frameTime := now.Sub(lastVSynch)
+				// Follow a fixed schedule rather than measuring from the end of the last frame. Otherwise,
+				// every little delay adds up, we run too slowly and the sound buffer runs dry.
+				nextFrame = nextFrame.Add(PalFrameTime)
+				if now.Sub(nextFrame) > maxCatchUp {
+					nextFrame = now
+				}
 
 				// Sleeping precision is too low, so we spin instead
-				if frameTime < PalFrameTime {
-					target := now.Add(PalFrameTime - frameTime)
-					for time.Now().Before(target) {
-						// Do nothing
-					}
+				for time.Now().Before(nextFrame) {
+					// Do nothing
 				}
-				lastVSynch = time.Now()
 
 				// The sound card has its own idea of time. Follow it by changing the pitch by a fraction
 				// of a percent depending on how full the sound buffer is.
