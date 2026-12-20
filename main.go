@@ -41,6 +41,8 @@ import (
 var cpuprofile = flag.String("cpuprofile", "", "write cpu profile to file")
 var loadasm = flag.String("loadasm", "", "load assembly language file")
 var sidModel = flag.Int("sid", 6581, "SID model. 6581 or 8580")
+var tapeFile = flag.String("tapefile", "", "tape image to insert (TAP, T64 or PRG), or a folder with images")
+var tapeMode = flag.String("tapemode", "fast", "how to load from tape. \"fast\" is nearly instant, \"native\" is as slow as the real thing")
 var mute = flag.Bool("mute", false, "turn off sound")
 
 var PalFPS = 50.125
@@ -53,6 +55,9 @@ func main() {
 	flag.Parse()
 	if *sidModel != 6581 && *sidModel != 8580 {
 		log.Fatalf("Unknown SID model: %d", *sidModel)
+	}
+	if *tapeMode != "fast" && *tapeMode != "native" {
+		log.Fatalf("Unknown tape mode: %s", *tapeMode)
 	}
 	if *cpuprofile != "" {
 		f, err := os.Create(*cpuprofile)
@@ -103,6 +108,13 @@ func main() {
 		if *sidModel == 8580 {
 			c64.Sid.SetChipType(sid.MOS8580)
 		}
+		c64.Tape.Fast = *tapeMode == "fast"
+		if *tapeFile != "" {
+			if err := c64.Tape.InsertFile(*tapeFile); err != nil {
+				log.Fatalf("Could not insert tape: %s", err)
+			}
+		}
+		buttons := tapeButtons{deck: &c64.Tape}
 		var player *audio.Player
 		if !*mute {
 			if player, err = audio.Open(); err != nil {
@@ -133,6 +145,8 @@ func main() {
 					// Do nothing
 				}
 
+				buttons.poll(win)
+
 				// The sound card has its own idea of time. Follow it by changing the pitch by a fraction
 				// of a percent depending on how full the sound buffer is.
 				if player != nil {
@@ -154,4 +168,30 @@ func main() {
 			n++
 		}
 	})
+}
+
+// tapeButtons lets the user control the tape drive from the keyboard
+type tapeButtons struct {
+	deck *computer.TapeDeck
+	down bool
+}
+
+func (b *tapeButtons) poll(win *pixelgl.Window) {
+	play, stop, rewind := win.Pressed(pixelgl.KeyF9), win.Pressed(pixelgl.KeyF10), win.Pressed(pixelgl.KeyF11)
+	wasDown := b.down
+	b.down = play || stop || rewind
+	if wasDown || !b.down || b.deck.Tape() == nil {
+		return
+	}
+	switch {
+	case play:
+		b.deck.Play()
+		log.Print("Tape: Play")
+	case stop:
+		b.deck.Stop()
+		log.Print("Tape: Stop")
+	case rewind:
+		b.deck.Rewind()
+		log.Print("Tape: Rewind")
+	}
 }

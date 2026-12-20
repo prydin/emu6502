@@ -115,6 +115,21 @@ func TestInterruptControl(t *testing.T) {
 	require.True(t, bus.NotIRQ.Get())
 }
 
+func TestFlagPin(t *testing.T) {
+	bus := core.Bus{}
+	c := CIA{}
+	c.Init(&bus)
+	c.PulseFlag()
+	c.Clock()
+	require.True(t, bus.NotIRQ.Get())
+	require.Equal(t, uint8(0x10), c.ReadByte(ICR))
+	c.WriteByte(ICR, 0x90)
+	c.PulseFlag()
+	c.Clock()
+	require.False(t, bus.NotIRQ.Get())
+	require.Equal(t, uint8(0x90), c.ReadByte(ICR))
+}
+
 func TestNMIConnection(t *testing.T) {
 	bus := core.Bus{}
 	c := CIA{}

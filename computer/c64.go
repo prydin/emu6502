@@ -36,6 +36,7 @@ type Commodore64 struct {
 	Sid      *sid.SID
 	Bus      core.Bus
 	Keyboard *keyboard.Keyboard
+	Tape     TapeDeck
 }
 
 // romOverRAM is a ROM sharing its addresses with RAM. Only reads see the ROM.
@@ -129,7 +130,24 @@ func (c *Commodore64) Init(screen vic_ii.Raster, dimensions vic_ii.ScreenDimensi
 		{ram4, ram4, kernalBank, kernalBank, ram4, ram4, kernalBank, kernalBank},
 	})
 	switcher.Switch(7)
-	c.Bus.SetSwitcher(switcher)
+
+	// The tape drive is connected to the CPU port, except for the signal from the tape
+	c.Tape = TapeDeck{}
+	c.Tape.init(&c.Cpu, &c.Bus)
+	c.Tape.OnPulse = cia1.PulseFlag
+	c.Bus.ConnectClockablePh1(&c.Tape)
+	c.Bus.SetPort(&core.ProcessorPort{
+		PullDown: func() uint8 {
+			if c.Tape.IsPlaying() {
+				return 0x10
+			}
+			return 0
+		},
+		OnChange: func(pins uint8) {
+			switcher.Switch(int(pins & 0x07))
+			c.Tape.SetMotor(pins&portMotorOff == 0)
+		},
+	})
 
 	c.Bus.Connect(ram0, 0x0000, 0x9fff) // Main RAM
 	c.Bus.Connect(ram1, 0xc000, 0xcfff) // High RAM

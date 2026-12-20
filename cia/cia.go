@@ -62,6 +62,7 @@ const (
 const (
 	icrTimerA = 0x01
 	icrTimerB = 0x02
+	icrFlag   = 0x10 // Negative edge on the FLAG pin
 	icrSet    = 0x80 // Write: Set or clear mask bits
 	icrActive = 0x80 // Read: Interrupt line is active
 )
@@ -223,6 +224,12 @@ func (c *CIA) Clock() {
 	if underflowA || underflowB {
 		c.checkInterrupt()
 	}
+}
+
+// PulseFlag signals a negative edge on the FLAG pin
+func (c *CIA) PulseFlag() {
+	c.icr |= icrFlag
+	c.checkInterrupt()
 }
 
 func (c *CIA) checkInterrupt() {

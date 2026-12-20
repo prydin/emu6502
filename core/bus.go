@@ -57,7 +57,7 @@ type Bus struct {
 	phase1     []Clockable
 	phase2     []Clockable
 	dmaAllowed bool
-	switcher *BankSwitcher
+	port       *ProcessorPort
 
 	// Event pins
 	RDY    TriState
@@ -101,6 +101,9 @@ func (b *Bus) ClockPh2() {
 }
 
 func (b *Bus) ReadByte(addr uint16) uint8 {
+	if addr < 2 && b.port != nil {
+		return b.port.ReadByte(addr)
+	}
 	d := b.pages[addr >> 8]
 	if d.device != nil {
 		return d.device.ReadByte(addr - d.start)
@@ -110,16 +113,17 @@ func (b *Bus) ReadByte(addr uint16) uint8 {
 }
 
 func (b *Bus) WriteByte(addr uint16, data uint8) {
-	// Special case: Write to the "CPU port" configures the bank switcher
-	if addr == 0x0001 && b.switcher != nil {
-		b.switcher.Switch(int(data & 0x07))
+	if addr < 2 && b.port != nil {
+		b.port.WriteByte(addr, data)
+		return
 	}
 	d := b.pages[addr >> 8]
 	d.device.WriteByte(addr-d.start, data)
 }
 
-func (b *Bus) SetSwitcher(switcher *BankSwitcher) {
-	b.switcher = switcher
+// SetPort makes the port built into the 6510 visible at address 0 and 1
+func (b *Bus) SetPort(port *ProcessorPort) {
+	b.port = port
 }
 
 func (b *Bus) CPUClaimBus() {

@@ -270,6 +270,10 @@ type CPU struct {
 
 	// Stunned by someone pulling RDY low?
 	stunned bool
+
+	// Functions called before executing the instruction at an address
+	traps     map[uint16]func()
+	trapPages [256]bool // Pages containing traps. Saves us from looking in the map every time
 }
 
 func (c *CPU) Init(bus *Bus) {
@@ -585,6 +589,11 @@ func (c *CPU) step() {
 			c.instruction = &c.irqPI
 		}
 	} else {
+		if c.trapPages[c.pc>>8] && c.bus.RDY.Get() {
+			if trap := c.traps[c.pc]; trap != nil {
+				trap()
+			}
+		}
 		c.fetchOpcode()
 		if c.stunned {
 			return
@@ -598,6 +607,35 @@ func (c *CPU) step() {
 func (c *CPU) acknowledgeNMI() {
 	c.nmiPending = false
 	c.nmiHistory = [3]bool{}
+}
+
+// SetTrap registers a function to be called every time the instruction at an address is about to be
+// executed. The function may change the state of the CPU, for example to replace a ROM routine.
+func (c *CPU) SetTrap(addr uint16, trap func()) {
+	if c.traps == nil {
+		c.traps = map[uint16]func(){}
+	}
+	c.traps[addr] = trap
+	c.trapPages[addr>>8] = true
+}
+
+// PeekReturnAddress returns the address on top of the stack. A JSR instruction stores the address of
+// its own last byte. Only for use in traps.
+func (c *CPU) PeekReturnAddress() uint16 {
+	low := c.bus.ReadByte(0x0100 | uint16(c.sp+1))
+	high := c.bus.ReadByte(0x0100 | uint16(c.sp+2))
+	return uint16(high)<<8 | uint16(low)
+}
+
+// ReturnFromSubroutine does the same thing as an RTS instruction. Only for use in traps.
+func (c *CPU) ReturnFromSubroutine() {
+	c.pc = c.PeekReturnAddress() + 1
+	c.sp += 2
+}
+
+// SetFlag sets or clears one of the status flags. Only for use in traps.
+func (c *CPU) SetFlag(flag uint8, value bool) {
+	c.updateFlag(flag, value)
 }
 
 // PC returns the program counter
