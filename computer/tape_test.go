@@ -226,6 +226,24 @@ func TestTape_FastThenCustomLoader(t *testing.T) {
 	require.InDelta(t, begin+256-79, c64.Tape.Position(), 3)
 }
 
+func TestTape_FastLongHeader(t *testing.T) {
+	c64, _ := bootC64(t)
+	c64.Tape.Fast = true
+	program := printProgram("LONG HEADER")
+	header := make([]byte, tape.HeaderSize+1)
+	copy(header, []byte{tape.HeaderRelocatable, 0x01, 0x08, uint8(1 + len(program)), 0x08})
+	tape.SetHeaderName(header, "LONG")
+	header[tape.HeaderSize] = 0x55
+	pulses := tape.EncodeBlock(nil, header, 1000)
+	pulses = tape.EncodeBlock(pulses, program, 1000)
+	c64.Tape.Insert(tape.New("", pulses))
+	screen := c64.command(t, "LOAD", 20)
+	require.Contains(t, screen, "FOUND LONG")
+	require.NotContains(t, screen, "ERROR")
+	require.NotEqual(t, uint8(0x55), c64.Bus.ReadByte(0x033c+tape.HeaderSize), "Must not write beyond the tape buffer")
+	require.Contains(t, c64.command(t, "RUN", 20), "LONG HEADER")
+}
+
 func TestTape_Folder(t *testing.T) {
 	dir, err := ioutil.TempDir("", "tape")
 	require.NoError(t, err)

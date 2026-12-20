@@ -108,6 +108,32 @@ func TestDecode_ErrorCorrection(t *testing.T) {
 	require.Equal(t, data, last.Data)
 }
 
+// Real tapes don't always look like the ones we make
+func TestDecode_RealWorldVariations(t *testing.T) {
+	header := makeHeader(HeaderAbsolute, "LOADER", 0x0302, 0x0304)
+	header = append(header, 0x42) // One byte longer than usual
+	var pulses []int
+	for _, copy := range []uint8{firstCopy, 0} {
+		pulses = appendShort(pulses, 2000)
+		for i := uint8(countdownLength); i > 0; i-- {
+			pulses = encodeByte(pulses, i|copy)
+		}
+		checksum := uint8(0)
+		for _, b := range header {
+			pulses = encodeByte(pulses, b)
+			checksum ^= b
+		}
+		pulses = append(encodeByte(pulses, checksum), longPulse, shortPulse)
+		pulses = append(pulses, 50000) // Long gap between the copies
+	}
+	pulses[2500] = longPulse // Damage the first copy
+	blocks := decode(pulses)
+	require.Len(t, blocks, 1)
+	require.True(t, blocks[0].Valid)
+	require.True(t, blocks[0].IsHeader())
+	require.Equal(t, header, blocks[0].Data)
+}
+
 func TestDecode_Noise(t *testing.T) {
 	r := rand.New(rand.NewSource(3))
 	pulses := make([]int, 200000)

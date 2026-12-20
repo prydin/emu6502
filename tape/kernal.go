@@ -46,7 +46,11 @@ const (
 	pause        = 330000 // Between blocks
 
 	countdownLength = 9
-	firstCopy       = 0x80 // Set in the countdown of the first copy
+
+	// The second copy of a block must start within this many pulses after the first one. The gap is
+	// normally short, but some tapes have a leader in between.
+	maxRepeatGap = 20000
+	firstCopy    = 0x80 // Set in the countdown of the first copy
 )
 
 // HeaderSize is the size of all header blocks as well as the blocks in data files
@@ -71,9 +75,10 @@ type Block struct {
 	End   int  // Position of the first pulse after the block
 }
 
-// IsHeader returns true if this block is the beginning of a file
+// IsHeader returns true if this block is the beginning of a file. Some tapes have a few extra bytes
+// in the header, which the KERNAL ignores.
 func (b *Block) IsHeader() bool {
-	if len(b.Data) != HeaderSize {
+	if len(b.Data) < HeaderSize {
 		return false
 	}
 	t := b.Data[0]
@@ -177,7 +182,8 @@ func decode(pulses []int) (blocks []Block) {
 		block := Block{Data: first.data, Sync: first.sync, End: first.end}
 		if first.first {
 			// The second copy should follow right after the first one
-			if second, ok := decodeCopy(pulses, first.end); ok && !second.first && second.sync-first.end < 4*repeatLeader {
+			if second, ok := decodeCopy(pulses, first.end); ok && !second.first && second.sync-first.end < maxRepeatGap &&
+				len(second.data) == len(first.data) {
 				block.End = second.end
 				first.repair(&second)
 				block.Data = first.data

@@ -181,7 +181,8 @@ func (t *TapeDeck) readBlock() {
 	}
 	var block *tape.Block
 	var data []byte
-	if t.cpu.PeekReturnAddress() == kernalSearchReturn {
+	header := t.cpu.PeekReturnAddress() == kernalSearchReturn
+	if header {
 		block = t.findHeader()
 		if block == nil && t.Fast {
 			data = t.findInFolder()
@@ -209,6 +210,9 @@ func (t *TapeDeck) readBlock() {
 			return // Let the KERNAL give it a try
 		}
 		data = block.Data
+		if header && len(data) > tape.HeaderSize {
+			data = data[:tape.HeaderSize] // The KERNAL ignores anything beyond the header
+		}
 		t.Seek(block.End)
 	}
 	t.transfer(data)
