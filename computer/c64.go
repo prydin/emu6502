@@ -26,15 +26,30 @@ import (
 	"github.com/prydin/emu6502/cia"
 	"github.com/prydin/emu6502/core"
 	"github.com/prydin/emu6502/keyboard"
+	"github.com/prydin/emu6502/sid"
 	vic_ii "github.com/prydin/emu6502/vic-ii"
 )
 
 type Commodore64 struct {
 	Cpu      core.CPU
 	Vic      vic_ii.VicII
+	Sid      *sid.SID
 	Bus      core.Bus
-	ram      core.RAM
 	Keyboard *keyboard.Keyboard
+}
+
+// romOverRAM is a ROM sharing its addresses with RAM. Only reads see the ROM.
+type romOverRAM struct {
+	rom core.AddressSpace
+	ram core.AddressSpace
+}
+
+func (r *romOverRAM) ReadByte(addr uint16) uint8 {
+	return r.rom.ReadByte(addr)
+}
+
+func (r *romOverRAM) WriteByte(addr uint16, data uint8) {
+	r.ram.WriteByte(addr, data)
 }
 
 func (c *Commodore64) Clock() {
@@ -51,7 +66,6 @@ func (c *Commodore64) Init(screen vic_ii.Raster, dimensions vic_ii.ScreenDimensi
 	colorRam := core.MakeRAM(1024)
 	c.Cpu.Init(&c.Bus)
 	c.Vic.Init(&vbus, &c.Bus, colorRam, screen, dimensions)
-	c.ram = core.RAM{Bytes: make([]uint8, 10000)} // TODO: Size
 
 	// Load ROMs
 	var err error
@@ -66,39 +80,53 @@ func (c *Commodore64) Init(screen vic_ii.Raster, dimensions vic_ii.ScreenDimensi
 
 	ram0 := core.MakeRAM(40960) // Main RAM
 	ram1 := core.MakeRAM(8192)  // High RAM
-	ram2 := core.MakeRAM(4096)  // Banked RAM
+	ram2 := core.MakeRAM(8192)  // Banked RAM
 	ram3 := core.MakeRAM(4096)  // Banked RAM
 	ram4 := core.MakeRAM(8192)  // Banked RAM
 
 	cia1 := cia.CIA{}
 	cia1.Init(&c.Bus)
+	cia1.PortA.PullUps = 0xff
+	cia1.PortB.PullUps = 0xff
 	c.Bus.ConnectClockablePh1(&cia1)
 	cia2 := cia.CIA{}
-	cia2.Init(&c.Bus)
+	cia2.InitNMI(&c.Bus)
+	cia2.PortA.PullUps = 0xff
+	cia2.PortA.OnOutput = func(pins uint8) {
+		c.Vic.SetBank(^pins & 0x03) // The two lowest bits select the VIC bank, but are inverted
+	}
 	c.Bus.ConnectClockablePh1(&cia2)
 
+	c.Sid = sid.New(sid.MOS6581)
+	c.Bus.ConnectClockablePh1(c.Sid)
+
 	io := core.NewPagedSpace([]core.AddressSpace{
-		&c.Vic,            // D000
-		&c.Vic,            // D100
-		&c.Vic,            // D200
-		&c.Vic,            // D300
-		core.MakeRAM(256), // D400 TODO: Placeholder for SID
-		core.MakeRAM(256), // D500 TODO: Placeholder for SID
-		core.MakeRAM(256), // D600 TODO: Placeholder for SID
-		core.MakeRAM(256), // D700 TODO: Placeholder for SID
-		colorRam.Page(0),  // D800
-		colorRam.Page(1),  // D900
-		colorRam.Page(2),  // DA00
-		colorRam.Page(3),  // DB00
-		&cia1,             // DC00
-		&cia2,             // DD00
+		&c.Vic,           // D000
+		&c.Vic,           // D100
+		&c.Vic,           // D200
+		&c.Vic,           // D300
+		c.Sid,            // D400
+		c.Sid,            // D500
+		c.Sid,            // D600
+		c.Sid,            // D700
+		colorRam.Page(0), // D800
+		colorRam.Page(1), // D900
+		colorRam.Page(2), // DA00
+		colorRam.Page(3), // DB00
+		&cia1,            // DC00
+		&cia2,            // DD00
 	})
+
+	// Writing to an address occupied by a ROM goes to the RAM below it
+	basicBank := &romOverRAM{basic, ram2}
+	charBank := &romOverRAM{&charset.CharacterROM, ram3}
+	kernalBank := &romOverRAM{kernal, ram4}
 
 	// Set up the main system Bus
 	switcher := core.NewBankSwitcher([][]core.AddressSpace{
-		{ram2, ram2, ram2, basic, ram2, ram2, ram2, basic},
-		{ram3, &charset.CharacterROM, &charset.CharacterROM, &charset.CharacterROM, ram3, io, io, io},
-		{ram4, ram4, kernal, kernal, ram4, ram4, kernal, kernal},
+		{ram2, ram2, ram2, basicBank, ram2, ram2, ram2, basicBank},
+		{ram3, charBank, charBank, charBank, ram3, io, io, io},
+		{ram4, ram4, kernalBank, kernalBank, ram4, ram4, kernalBank, kernalBank},
 	})
 	switcher.Switch(7)
 	c.Bus.SetSwitcher(switcher)
@@ -108,7 +136,16 @@ func (c *Commodore64) Init(screen vic_ii.Raster, dimensions vic_ii.ScreenDimensi
 	c.Bus.Connect(switcher.GetBank(0), 0xa000, 0xbfff)
 	c.Bus.Connect(switcher.GetBank(1), 0xd000, 0xdfff)
 	c.Bus.Connect(switcher.GetBank(2), 0xe000, 0xffff)
-	c.Bus.Connect(colorRam, 0xd800, 0xdbff) // Color RAM
+
+	// The VIC sees the lower four bits of whatever the CPU is reading when it accesses the color RAM
+	// without owning the bus. That's nearly always the next opcode. Never read from I/O here, since
+	// that may have side effects.
+	c.Vic.CPUDataBus = func() uint8 {
+		if pc := c.Cpu.PC(); pc&0xf000 != 0xd000 {
+			return c.Bus.ReadByte(pc)
+		}
+		return 0xff
+	}
 
 	// Connect peripherals
 	c.Keyboard = &keyboard.Keyboard{}

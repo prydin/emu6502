@@ -23,19 +23,19 @@ package vic_ii
 
 // PAL screen constants
 const (
-	PalFirstVisibleCycle = 11
+	PalFirstVisibleCycle = 13
 	PalFirstVisibleLine  = 16
 	PalLastVisibleLine   = 287
 	PalCyclesPerLine     = 63
-	PalLastVisibleCycle  = 58
+	PalLastVisibleCycle  = 60
 
 	PalLeftBorderWidth40Cols  = 32
 	PalRightBorderWidth40Cols = 32
-	PalLeftBorderWidth38Cols  = 46
-	PalRightBorderWidth38Cols = 36
+	PalLeftBorderWidth38Cols  = 39
+	PalRightBorderWidth38Cols = 41
 
-	PalTopBorderHeight40Cols = 36
-	PalTopBorderHeight38Cols = 40
+	PalTopBorderHeight40Cols = 35
+	PalTopBorderHeight38Cols = 39
 
 	PalContentTop25Lines    = PalFirstVisibleLine + PalTopBorderHeight40Cols
 	PalContentTop24Lines    = PalFirstVisibleLine + PalTopBorderHeight38Cols
@@ -45,7 +45,7 @@ const (
 	PalContentWidth40Cols = 320
 	PalContentWidth38Cols = PalContentWidth40Cols - 16
 
-	PalFirstContentCycle = 15
+	PalFirstContentCycle = 17
 	PalLastContentCycle  = 56
 	PalScreenWidth       = PalCyclesPerLine * 8
 	PalScreenHeight      = 312
@@ -56,7 +56,7 @@ const (
 	PalCycles = PalCyclesPerLine * 312
 
 	PalVisibleWidth  = PalContentWidth40Cols + PalRightBorderWidth40Cols + PalLeftBorderWidth40Cols
-	PalVisibleHeight = PalContentBottom25Lines + PalTopBorderHeight40Cols
+	PalVisibleHeight = PalLastVisibleLine - PalFirstVisibleLine + 1
 )
 
 type ScreenDimensions struct {
@@ -100,7 +100,7 @@ var PALDimensions = ScreenDimensions{
 	LeftBorderWidth38Cols:  PalLeftBorderWidth38Cols,
 	LeftBorderWidth40Cols:  PalLeftBorderWidth40Cols,
 	RightBorderWidth38Cols: PalRightBorderWidth38Cols,
-	RightBorderWidth40Cols: PalLeftBorderWidth40Cols,
+	RightBorderWidth40Cols: PalRightBorderWidth40Cols,
 
 
 	ContentWidth40Cols:    PalContentWidth40Cols,

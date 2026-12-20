@@ -29,25 +29,55 @@ type Voice struct {
 }
 
 func NewVoice(generator *Generator, envelopeGenerator *EnvelopeGenerator, chipType int) *Voice {
-	// The DC biases are different across chip types.
-	voiceDC := soundSample(0)
-	waveZero := soundSample(0x800)
-	if chipType == MOS6581 {
-		waveZero = 0x380
-		voiceDC = 0x800 * 0xff
-	}
 	v := Voice{
-		voiceDC:   voiceDC,
-		waveZero:  waveZero,
 		generator: generator,
 		envelope:  envelopeGenerator,
 	}
+	v.setChipType(chipType)
 	v.reset()
 	return &v
 }
 
+func (v *Voice) setChipType(chipType int) {
+	// The DC biases are different across chip types.
+	v.voiceDC = 0
+	v.waveZero = 0x800
+	if chipType == MOS6581 {
+		v.waveZero = 0x380
+		v.voiceDC = 0x800 * 0xff
+	}
+	v.generator.setChipType(chipType)
+}
+
+// writeRegister handles writes to the seven registers controlling the voice
+func (v *Voice) writeRegister(reg uint16, data uint8) {
+	g := v.generator
+	switch reg {
+	case REG_FREQ_LO:
+		g.freq = g.freq&0xff00 | reg16(data)
+	case REG_FREQ_HI:
+		g.freq = g.freq&0x00ff | reg16(data)<<8
+	case REG_PW_LO:
+		g.pulseWidth = g.pulseWidth&0xf00 | reg12(data)
+	case REG_PW_HI:
+		g.pulseWidth = g.pulseWidth&0x0ff | reg12(data&0x0f)<<8
+	case REG_CONTROL:
+		g.setControl(data)
+		v.envelope.setControl(reg8(data))
+	case REG_ATTACK_DECAY:
+		v.envelope.setAttackDecay(data)
+	case REG_SUSTAIN_RELEASE:
+		v.envelope.setSustainRelease(data)
+	}
+}
+
+// normalized returns the output on a scale where the waveform has a peak-to-peak value of one at full volume
+func (v *Voice) normalized() float64 {
+	return float64(v.ReadOutput()) * (1.0 / (0xfff * 0xff))
+}
+
 func (v *Voice) ReadOutput() soundSample {
-	return soundSample(v.generator.ReadOutput()) - v.waveZero*soundSample(v.envelope.ReadOutput()) + v.voiceDC
+	return (soundSample(v.generator.ReadOutput())-v.waveZero)*soundSample(v.envelope.ReadOutput()) + v.voiceDC
 }
 
 func (v *Voice) reset() {

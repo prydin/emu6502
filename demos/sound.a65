@@ -1,0 +1,92 @@
+; Plays an arpeggio with a filter sweep on top of a bass line. Uses the normal 60Hz interrupt, so
+; BASIC can still be used while it's playing.
+;
+; Start with --loadasm demos/sound.a65 and type SYS 8192
+
+        .ORG    $2000
+
+SID     .EQ     $D400
+TEMPO   .EQ     7       ; Interrupts per note
+
+        SEI
+        LDX     #$18        ; Set all SID registers
+INIT    LDA     REGS,X
+        STA     SID,X
+        DEX
+        BPL     INIT
+        LDA     #<PLAY
+        STA     $0314
+        LDA     #>PLAY
+        STA     $0315
+        CLI
+        RTS
+
+PLAY    DEC     DELAY
+        BNE     SWEEP
+        LDA     #TEMPO
+        STA     DELAY
+        LDX     POS
+
+        ; Arpeggio on voice 1
+        LDA     #$40        ; Gate off to restart the envelope
+        STA     SID+$04
+        LDA     NOTELO,X
+        STA     SID+$00
+        LDA     NOTEHI,X
+        STA     SID+$01
+        LDA     #$41
+        STA     SID+$04
+
+        ; Bass on voice 2 every fourth note
+        TXA
+        AND     #$03
+        BNE     NEXT
+        LDA     #$20
+        STA     SID+$0B
+        LDA     BASSLO,X
+        STA     SID+$07
+        LDA     BASSHI,X
+        STA     SID+$08
+        LDA     #$21
+        STA     SID+$0B
+
+NEXT    INX
+        TXA
+        AND     #$0F
+        STA     POS
+
+        ; Move the filter cutoff up and down
+SWEEP   LDA     CUTOFF
+        CLC
+        ADC     DIR
+        STA     CUTOFF
+        STA     SID+$16
+        CMP     #$B0
+        BEQ     TURN
+        CMP     #$40
+        BNE     DONE
+TURN    LDA     DIR
+        EOR     #$FE        ; 1 <-> $FF
+        STA     DIR
+DONE    JMP     $EA31
+
+DELAY   .DB     1
+POS     .DB     0
+CUTOFF  .DB     $40
+DIR     .DB     $FF
+
+        ;       Freq      Pulse     Ctrl AD   SR
+REGS    .DB     $00, $00, $00, $06, $40, $08, $A8
+        .DB     $00, $00, $00, $08, $20, $0A, $A6
+        .DB     $00, $00, $00, $08, $00, $00, $00
+        .DB     $00, $40, $A1, $1F
+
+        ; A minor followed by F major
+NOTELO  .DB     $A2, $67, $ED, $45, $ED, $67, $A2, $ED
+        .DB     $9D, $A2, $67, $3B, $67, $A2, $9D, $67
+NOTEHI  .DB     $0E, $11, $15, $1D, $15, $11, $0E, $15
+        .DB     $0B, $0E, $11, $17, $11, $0E, $0B, $11
+BASSLO  .DB     $A9, 0, 0, 0, $A9, 0, 0, 0
+        .DB     $E7, 0, 0, 0, $E7, 0, 0, 0
+BASSHI  .DB     $03, 0, 0, 0, $03, 0, 0, 0
+        .DB     $02, 0, 0, 0, $02, 0, 0, 0

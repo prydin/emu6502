@@ -201,7 +201,7 @@ func (p *PagedSpace) ReadByte(addr uint16) uint8 {
 	}
 	page := p.pages[n]
 	if page != nil {
-		return page.ReadByte(addr)
+		return page.ReadByte(addr & 0xff)
 	}
 	return 0
 }
@@ -213,7 +213,7 @@ func (p *PagedSpace) WriteByte(addr uint16, data uint8) {
 	}
 	page := p.pages[n]
 	if page != nil {
-		page.WriteByte(addr, data)
+		page.WriteByte(addr&0xff, data)
 	}
 }
 

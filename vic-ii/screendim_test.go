@@ -27,5 +27,14 @@ import (
 )
 
 func TestScreenDim(t *testing.T) {
-	require.Equal(t, 403, PalRightBorderWidth38Cols+PalContentWidth40Cols+PalRightBorderWidth40Cols, "Visible width doesn't add up")
+	visible := (PalLastVisibleCycle - PalFirstVisibleCycle + 1) * 8
+	require.Equal(t, visible, PalVisibleWidth, "Visible width doesn't match visible cycles")
+	require.Equal(t, visible, PalLeftBorderWidth40Cols+PalContentWidth40Cols+PalRightBorderWidth40Cols, "Visible width doesn't add up")
+	require.Equal(t, visible, PalLeftBorderWidth38Cols+PalContentWidth38Cols+PalRightBorderWidth38Cols, "Visible width doesn't add up")
+
+	// vic-ii.txt: 3.9
+	require.Equal(t, 51, PalContentTop25Lines)
+	require.Equal(t, 251, PalContentBottom25Lines)
+	require.Equal(t, 55, PalContentTop24Lines)
+	require.Equal(t, 247, PalContentBottom24Lines)
 }

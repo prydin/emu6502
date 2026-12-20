@@ -26,8 +26,10 @@ import (
 	"github.com/beevik/go6502/asm"
 	"github.com/faiface/pixel"
 	"github.com/faiface/pixel/pixelgl"
+	"github.com/prydin/emu6502/audio"
 	"github.com/prydin/emu6502/computer"
 	"github.com/prydin/emu6502/screen"
+	"github.com/prydin/emu6502/sid"
 	vic_ii "github.com/prydin/emu6502/vic-ii"
 	"image"
 	"log"
@@ -38,12 +40,17 @@ import (
 
 var cpuprofile = flag.String("cpuprofile", "", "write cpu profile to file")
 var loadasm = flag.String("loadasm", "", "load assembly language file")
+var sidModel = flag.Int("sid", 6581, "SID model. 6581 or 8580")
+var mute = flag.Bool("mute", false, "turn off sound")
 
 var PalFPS = 50.125
 var PalFrameTime = time.Duration((1 / PalFPS) * 1e9)
 
 func main() {
 	flag.Parse()
+	if *sidModel != 6581 && *sidModel != 8580 {
+		log.Fatalf("Unknown SID model: %d", *sidModel)
+	}
 	if *cpuprofile != "" {
 		f, err := os.Create(*cpuprofile)
 		if err != nil {
@@ -90,6 +97,19 @@ func main() {
 		c64.Cpu.CrashOnInvalidInst = true // TODO: Make configurable
 		c64.Init(scr, vic_ii.PALDimensions)
 		c64.Keyboard.SetProvider(win)
+		if *sidModel == 8580 {
+			c64.Sid.SetChipType(sid.MOS8580)
+		}
+		var player *audio.Player
+		if !*mute {
+			if player, err = audio.Open(); err != nil {
+				log.Printf("Running without sound: %s", err)
+				player = nil
+			} else {
+				defer player.Close()
+				c64.Sid.SetOutput(player, sid.PalClock, audio.SampleRate)
+			}
+		}
 		//c64.cpu.Trace = true
 		c64.Cpu.Reset()
 
@@ -108,6 +128,12 @@ func main() {
 					}
 				}
 				lastVSynch = time.Now()
+
+				// The sound card has its own idea of time. Follow it by changing the pitch by a fraction
+				// of a percent depending on how full the sound buffer is.
+				if player != nil {
+					c64.Sid.AdjustRate(1 + (0.5-player.Fill())*0.01)
+				}
 			}
 			c64.Clock()
 			if code != nil && n > 10000000 {

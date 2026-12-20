@@ -418,7 +418,7 @@ func TestSAccess(t *testing.T) {
 			vicii.Clock()
 		}
 		require.Equalf(t, uint16(0x2000), vicii.sprites[i].pointer, "Pointer mismatch at sprite %d", i)
-		require.Equalf(t, uint32(0x00000102), vicii.sprites[i].sequencer, "Data mismatch on sprite %d", i)
+		require.Equalf(t, uint32(0x00000102), vicii.sprites[i].data, "Data mismatch on sprite %d", i)
 	}
 }
 

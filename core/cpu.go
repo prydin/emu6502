@@ -235,12 +235,15 @@ type CPU struct {
 
 	// Internal registers
 	operand            uint16       // Current operand address
+	badAddress         uint16       // Indexed address before the page carry was applied. Target of the dummy read
+	baseHigh           uint8        // High byte of the address before indexing. Used by SHA, SHX, SHY and TAS
 	address            uint8        // Intermediate address storage during indirect addressing op
 	alu                uint8        // ALU internal accumulator
 	halted             bool         // Halt CPU. Used for debugging
 	CrashOnInvalidInst bool         // Used for debugging
 	HaltOnBRK          bool         // Used for debugging
 	Trace              bool         // Trace each instruction to stdout
+	TraceOpcodes       bool         // Let $EF/$FF turn tracing on/off instead of executing ISC. Set before Init
 	instruction        *Instruction // Current instruction
 
 	// AddressSpace abstraction
@@ -253,12 +256,17 @@ type CPU struct {
 	// Interrupt pseudo instructions
 	irqPI Instruction
 	nmiPI Instruction
+	vector uint16 // Interrupt vector being fetched
 	brkPI Instruction
 	rstPI Instruction
 
-	// Interupt service flags
-	inIRQ bool
-	inNMI bool
+	// Interrupt polling. The decision to service an interrupt is based on the state of
+	// the interrupt lines (and the I flag) two cycles before the next opcode fetch, so we
+	// keep a short history. Index 0 is the most recently completed cycle.
+	irqHistory  [3]bool
+	nmiHistory  [3]bool
+	nmiPending  bool // Falling edge seen on NMI but not yet serviced
+	branchDelay bool // Last instruction was a taken branch within a page. Those poll one cycle early
 
 	// Stunned by someone pulling RDY low?
 	stunned bool
@@ -275,37 +283,26 @@ func (c *CPU) Init(bus *Bus) {
 	// Addressing mode instructionSet
 	zeroPageX := []func(){c.fetchOperandLow, c.addXToLowOperand}
 	zeroPageY := []func(){c.fetchOperandLow, c.addYToLowOperand}
-	absXOverlap := []func(){c.fetchOperandLow, c.fetchOperandHighAndAddX, c.nop}
-	absYOverlap := []func(){c.fetchOperandLow, c.fetchOperandHighAndAddY, c.nop}
-	absX := []func(){c.fetchOperandLow, c.fetchOperandHigh, c.addXToOperand}
-	absY := []func(){c.fetchOperandLow, c.fetchOperandHigh, c.addYToOperand}
+	absXOverlap := []func(){c.fetchOperandLow, c.fetchOperandHighAndAddX, c.dummyRead}
+	absYOverlap := []func(){c.fetchOperandLow, c.fetchOperandHighAndAddY, c.dummyRead}
+	absX := []func(){c.fetchOperandLow, c.fetchOperandHighAndAddXNoSkip, c.dummyRead}
+	absY := []func(){c.fetchOperandLow, c.fetchOperandHighAndAddYNoSkip, c.dummyRead}
 	indirectX := []func(){c.fetchAddressLow, c.addXToAddress, c.fetchIndirectLow, c.fetchIndirectHigh}
-	indirectY := []func(){c.fetchAddressLow, c.fetchIndirectLow, c.fetchIndirectHighAndAddY, c.nop}
+	indirectY := []func(){c.fetchAddressLow, c.fetchIndirectLow, c.fetchIndirectHighAndAddY, c.dummyRead}
+	// Writes and read-modify-write instructions always spend the extra cycle
+	indirectYNoSkip := []func(){c.fetchAddressLow, c.fetchIndirectLow, c.fetchIndirectHighAndAddYNoSkip, c.dummyRead}
 
 	// Processor control instructions
 	if c.HaltOnBRK {
 		c.instructionSet[BRK] = MkInstr("BRK", []func(){func() { c.halted = true }})
 	} else {
 		c.instructionSet[BRK] = MkInstr("BRK", []func(){
-			func() {
-				t := c.readByte(IRQ_VEC)
-				if c.stunned {
-					return
-				}
-				c.operand = uint16(t)
-			},
-			func() {
-				t := c.readByte(IRQ_VEC + 1)
-				if c.stunned {
-					return
-				}
-				c.operand |= uint16(t) << 8
-				c.pc++ // BRK is a two-byte instruction
-			},
+			c.skipByte, // BRK is a two-byte instruction
 			c.pushInterruptReturnAddressHigh,
 			c.pushInterruptReturnAddressLow,
 			c.php_brk,
-			c.jump,
+			c.fetchVectorLow,
+			c.fetchVectorHighAndJump,
 		})
 	}
 	c.instructionSet[NOP] = MkInstr("NOP", []func(){c.nop})
@@ -325,7 +322,7 @@ func (c *CPU) Init(bus *Bus) {
 	c.instructionSet[STA_AX] = MkInstr("STA_AX", append(absX, c.sta))
 	c.instructionSet[STA_AY] = MkInstr("STA_AY", append(absY, c.sta))
 	c.instructionSet[STA_INDX] = MkInstr("STA_INDX", append(indirectX, c.sta))
-	c.instructionSet[STA_INDY] = MkInstr("STA_INDY", append(indirectY, c.sta))
+	c.instructionSet[STA_INDY] = MkInstr("STA_INDY", append(indirectYNoSkip, c.sta))
 
 	// Index X load/store
 	c.instructionSet[LDX_A] = MkInstr("LDX_A", append(fetch16Bits, c.ldx))
@@ -348,10 +345,10 @@ func (c *CPU) Init(bus *Bus) {
 	c.instructionSet[LDY_AX] = MkInstr("LDY_AX", append(absXOverlap, c.ldy))
 
 	// Inc/dec register
-	c.instructionSet[INX] = MkInstr("INX", []func(){c.inx})
-	c.instructionSet[INY] = MkInstr("INY", []func(){c.iny})
-	c.instructionSet[DEX] = MkInstr("DEX", []func(){c.dex})
-	c.instructionSet[DEY] = MkInstr("DEY", []func(){c.dey})
+	c.instructionSet[INX] = MkInstr("INX", c.implied(c.inx))
+	c.instructionSet[INY] = MkInstr("INY", c.implied(c.iny))
+	c.instructionSet[DEX] = MkInstr("DEX", c.implied(c.dex))
+	c.instructionSet[DEY] = MkInstr("DEY", c.implied(c.dey))
 
 	// INC
 	c.instructionSet[INC_Z] = MkInstr("INC_Z", append(fetch8Bits, c.loadALU, c.inc, c.storeALU))
@@ -370,9 +367,9 @@ func (c *CPU) Init(bus *Bus) {
 	c.instructionSet[JMP_IND] = MkInstr("JMP_IND", []func(){c.fetchOperandLow, c.fetchOperandHigh, c.loadPCLow, c.loadPCHigh})
 
 	// JSR/RTS
-	c.instructionSet[JSR_A] = MkInstr("JSR_A", append(fetch16Bits, c.pushReturnAddressHigh, c.pushReturnAddressLow, c.jump))
-	c.instructionSet[RTS] = MkInstr("RTS", []func(){c.nop, c.pullOperandLow, c.pullOperandHigh, c.jump, c.incPc})
-	c.instructionSet[RTI] = MkInstr("RTI", []func(){c.plp, c.pullOperandLow, c.pullOperandHigh, c.jump, c.restoreCPUState})
+	c.instructionSet[JSR_A] = MkInstr("JSR_A", []func(){c.fetchOperandLow, c.readStack, c.pushReturnAddressHigh, c.pushReturnAddressLow, c.fetchHighAndJump})
+	c.instructionSet[RTS] = MkInstr("RTS", []func(){c.nop, c.readStack, c.pullOperandLow, c.pullOperandHighAndJump, c.incPc})
+	c.instructionSet[RTI] = MkInstr("RTI", []func(){c.nop, c.readStack, c.plp, c.pullOperandLow, c.pullOperandHighAndJump})
 
 	// Branching
 	c.instructionSet[BCC_R] = MkInstr("BCC_R", []func(){c.bcc, c.doBranch, c.nop})
@@ -385,29 +382,29 @@ func (c *CPU) Init(bus *Bus) {
 	c.instructionSet[BVS_R] = MkInstr("BVS_R", []func(){c.bvs, c.doBranch, c.nop})
 
 	// Flag manipulations
-	c.instructionSet[CLC] = MkInstr("CLC", []func(){c.clc})
-	c.instructionSet[CLD] = MkInstr("CLD", []func(){c.cld})
-	c.instructionSet[CLV] = MkInstr("CLV", []func(){c.clv})
-	c.instructionSet[CLI] = MkInstr("CLI", []func(){c.cli})
-	c.instructionSet[SEC] = MkInstr("SEC", []func(){c.sec})
-	c.instructionSet[SED] = MkInstr("SED", []func(){c.sed})
-	c.instructionSet[SEI] = MkInstr("SEI", []func(){c.sei})
+	c.instructionSet[CLC] = MkInstr("CLC", c.implied(c.clc))
+	c.instructionSet[CLD] = MkInstr("CLD", c.implied(c.cld))
+	c.instructionSet[CLV] = MkInstr("CLV", c.implied(c.clv))
+	c.instructionSet[CLI] = MkInstr("CLI", c.implied(c.cli))
+	c.instructionSet[SEC] = MkInstr("SEC", c.implied(c.sec))
+	c.instructionSet[SED] = MkInstr("SED", c.implied(c.sed))
+	c.instructionSet[SEI] = MkInstr("SEI", c.implied(c.sei))
 
 	// Transfer instructions.
-	c.instructionSet[TAX] = MkInstr("TAX", []func(){c.tax})
-	c.instructionSet[TAY] = MkInstr("TAY", []func(){c.tay})
-	c.instructionSet[TSX] = MkInstr("TSX", []func(){c.tsx})
-	c.instructionSet[TXA] = MkInstr("TXA", []func(){c.txa})
-	c.instructionSet[TYA] = MkInstr("TYA", []func(){c.tya})
-	c.instructionSet[TXS] = MkInstr("TXS", []func(){c.txs})
+	c.instructionSet[TAX] = MkInstr("TAX", c.implied(c.tax))
+	c.instructionSet[TAY] = MkInstr("TAY", c.implied(c.tay))
+	c.instructionSet[TSX] = MkInstr("TSX", c.implied(c.tsx))
+	c.instructionSet[TXA] = MkInstr("TXA", c.implied(c.txa))
+	c.instructionSet[TYA] = MkInstr("TYA", c.implied(c.tya))
+	c.instructionSet[TXS] = MkInstr("TXS", c.implied(c.txs))
 
 	// Stack instructions
 	// The NOPs are a bit of a cheat to get the instruction timing right.
 	// The bus timing is still correct.
 	c.instructionSet[PHA] = MkInstr("PHA", []func(){c.nop, c.pha})
 	c.instructionSet[PHP] = MkInstr("PHP", []func(){c.nop, c.php})
-	c.instructionSet[PLA] = MkInstr("PLA", []func(){c.nop, c.pla})
-	c.instructionSet[PLP] = MkInstr("PLP", []func(){c.nop, c.plp})
+	c.instructionSet[PLA] = MkInstr("PLA", []func(){c.nop, c.readStack, c.pla})
+	c.instructionSet[PLP] = MkInstr("PLP", []func(){c.nop, c.readStack, c.plp})
 
 	// Arithmetic
 	c.instructionSet[ADC_A] = MkInstr("ADC_A", append(fetch16Bits, c.adc))
@@ -455,22 +452,22 @@ func (c *CPU) Init(bus *Bus) {
 	c.instructionSet[EOR_Z] = MkInstr("EOR_Z", append(fetch8Bits, c.eor))
 	c.instructionSet[BIT_Z] = MkInstr("BIT_Z", append(fetch8Bits, c.bit))
 	c.instructionSet[BIT_A] = MkInstr("BIT_A", append(fetch16Bits, c.bit))
-	c.instructionSet[ASL_ACC] = MkInstr("ASL_ACC", []func(){c.asl_acc})
+	c.instructionSet[ASL_ACC] = MkInstr("ASL_ACC", c.implied(c.asl_acc))
 	c.instructionSet[ASL_Z] = MkInstr("ASL_Z", append(fetch8Bits, c.loadALU, c.asl_alu, c.storeALU))
 	c.instructionSet[ASL_ZX] = MkInstr("ASL_ZX", append(zeroPageX, c.loadALU, c.asl_alu, c.storeALU))
 	c.instructionSet[ASL_A] = MkInstr("ASL_A", append(fetch16Bits, c.loadALU, c.asl_alu, c.storeALU))
 	c.instructionSet[ASL_AX] = MkInstr("ASL_AX", append(absX, c.loadALU, c.asl_alu, c.storeALU))
-	c.instructionSet[LSR_ACC] = MkInstr("LSR_ACC", []func(){c.lsr_acc})
+	c.instructionSet[LSR_ACC] = MkInstr("LSR_ACC", c.implied(c.lsr_acc))
 	c.instructionSet[LSR_Z] = MkInstr("LSR_Z", append(fetch8Bits, c.loadALU, c.lsr_alu, c.storeALU))
 	c.instructionSet[LSR_ZX] = MkInstr("LSR_ZX", append(zeroPageX, c.loadALU, c.lsr_alu, c.storeALU))
 	c.instructionSet[LSR_A] = MkInstr("LSR_A", append(fetch16Bits, c.loadALU, c.lsr_alu, c.storeALU))
 	c.instructionSet[LSR_AX] = MkInstr("LSR_AX", append(absX, c.loadALU, c.lsr_alu, c.storeALU))
-	c.instructionSet[ROL_ACC] = MkInstr("ROL_ACC", []func(){c.rol_acc})
+	c.instructionSet[ROL_ACC] = MkInstr("ROL_ACC", c.implied(c.rol_acc))
 	c.instructionSet[ROL_Z] = MkInstr("ROL_Z", append(fetch8Bits, c.loadALU, c.rol_alu, c.storeALU))
 	c.instructionSet[ROL_ZX] = MkInstr("ROL_ZX", append(zeroPageX, c.loadALU, c.rol_alu, c.storeALU))
 	c.instructionSet[ROL_A] = MkInstr("ROL_A", append(fetch16Bits, c.loadALU, c.rol_alu, c.storeALU))
 	c.instructionSet[ROL_AX] = MkInstr("ROL_AX", append(absX, c.loadALU, c.rol_alu, c.storeALU))
-	c.instructionSet[ROR_ACC] = MkInstr("ROR_ACC", []func(){c.ror_acc})
+	c.instructionSet[ROR_ACC] = MkInstr("ROR_ACC", c.implied(c.ror_acc))
 	c.instructionSet[ROR_Z] = MkInstr("ROR_Z", append(fetch8Bits, c.loadALU, c.ror_alu, c.storeALU))
 	c.instructionSet[ROR_ZX] = MkInstr("ROR_ZX", append(zeroPageX, c.loadALU, c.ror_alu, c.storeALU))
 	c.instructionSet[ROR_A] = MkInstr("ROR_A", append(fetch16Bits, c.loadALU, c.ror_alu, c.storeALU))
@@ -491,111 +488,126 @@ func (c *CPU) Init(bus *Bus) {
 	c.instructionSet[CPY_I] = MkInstr("CPY_I", []func(){c.cpy_i})
 	c.instructionSet[CPY_Z] = MkInstr("CPY_Z", append(fetch8Bits, c.cpy))
 	c.instructionSet[CPY_A] = MkInstr("CPY_A", append(fetch16Bits, c.cpy))
-	c.instructionSet[TRACE_ON] = MkInstr("TRACEON", []func(){func() { c.Trace = true }})
-	c.instructionSet[TRACE_OFF] = MkInstr("TRACEOFF", []func(){func() { c.Trace = false }})
 
-	interruptTail := []func(){
+	// Interrupt pseudo instructions. The first of the seven cycles is the opcode fetch
+	// that gets thrown away when the interrupt is recognized. See Clock().
+	interrupt := []func(){
+		c.nop,
 		c.pushInterruptReturnAddressHigh,
 		c.pushInterruptReturnAddressLow,
 		c.php_hw,
-		c.nop,
-		c.jump,
+		c.fetchVectorLow,
+		c.fetchVectorHighAndJump,
 	}
+	c.irqPI = MkInstr("[IRQ]", interrupt)
+	c.nmiPI = MkInstr("[NMI]", interrupt)
+	c.rstPI = MkInstr("[RST]", []func(){
+		func() { c.vector = RST_VEC; c.fetchVectorByte(0) },
+		c.fetchVectorHighAndJump,
+	})
 
-	// Interrupt pseudo instructions
-	c.irqPI = MkInstr("[IRQ]", append([]func(){
-		func() {
-			t := uint16(c.readByte(IRQ_VEC))
-			if c.stunned {
-				return
-			}
-			c.operand = t
-		},
-		func() {
-			t := uint16(c.readByte(IRQ_VEC + 1))
-			if c.stunned {
-				return
-			}
-			c.operand |= t << 8
-		}}, interruptTail...))
-	c.rstPI = MkInstr("[RST]", append([]func(){
-		func() {
-			t := uint16(c.readByte(RST_VEC))
-			if c.stunned {
-				return
-			}
-			c.operand = t
-		},
-		func() {
-			t := uint16(c.readByte(RST_VEC + 1))
-			if c.stunned {
-				return
-			}
-			c.operand |= t << 8
-		}}, c.jump))
-	c.nmiPI = MkInstr("[NMI]", append([]func(){
-		func() {
-			t := uint16(c.readByte(NMI_VEC))
-			if c.stunned {
-				return
-			}
-			c.operand = t
-		},
-		func() {
-			t := uint16(c.readByte(NMI_VEC + 1))
-			if c.stunned {
-				return
-			}
-			c.operand |= t << 8
-		}}, interruptTail...))
+	c.initIllegal()
+	if c.TraceOpcodes {
+		c.instructionSet[TRACE_ON] = MkInstr("TRACEON", []func(){func() { c.Trace = true }})
+		c.instructionSet[TRACE_OFF] = MkInstr("TRACEOFF", []func(){func() { c.Trace = false }})
+	}
 }
 
 func (c *CPU) Reset() {
 	c.flags = 0
 	c.halted = false
 	c.sp = 0xfd
+	c.irqHistory = [3]bool{}
+	c.acknowledgeNMI()
+	c.branchDelay = false
 	c.instruction = &c.rstPI // Load RST pseudo instruction
 	c.microPc = 0
 }
 
 func (c *CPU) Clock() {
+	if c.bus.NotNMI.GetEdge() == -1 {
+		c.nmiPending = true
+	}
+	irq := c.flags&FLAG_I == 0 && !c.bus.NotIRQ.Get()
+
 	if c.bus.RDY.Get() {
 		c.stunned = false
 		c.bus.CPUClaimBus() // No more DMA for you!
 	}
+	if !c.stunned {
+		c.step()
+	}
 	if c.stunned {
+		// The cycle will be repeated. An interrupt arriving while we're waiting is treated
+		// as if it arrived during the cycle before the one we're stuck in. SEI is special:
+		// it masks interrupts arriving while it's waiting for its second cycle.
+		if c.instruction != &c.instructionSet[SEI] || c.microPc != 0 {
+			c.irqHistory[0] = c.irqHistory[0] || irq
+		}
+		c.nmiHistory[0] = c.nmiHistory[0] || c.nmiPending
 		return
 	}
-
-	// About to load a new instruction?
-	if c.instruction == nil || c.microPc >= len(c.instruction.Microcode) {
-		if c.bus.NotNMI.GetEdge() == -1 && !c.inNMI {
-			c.instruction = &c.nmiPI
-			c.inNMI = true
-		} else if !(c.flags&FLAG_I != 0 || c.inIRQ || c.inNMI || c.bus.NotIRQ.Get()) {
-			c.instruction = &c.irqPI
-			c.inIRQ = true
-		} else {
-			c.fetchOpcode()
-			if c.stunned {
-				return
-			}
-		}
-		c.microPc = 0
-	} else {
-		c.instruction.Microcode[c.microPc]()
-		if c.stunned {
-			return
-		}
-		c.microPc++
-	}
+	c.irqHistory[2], c.irqHistory[1], c.irqHistory[0] = c.irqHistory[1], c.irqHistory[0], irq
+	c.nmiHistory[2], c.nmiHistory[1], c.nmiHistory[0] = c.nmiHistory[1], c.nmiHistory[0], c.nmiPending
 	if c.Trace {
 		fmt.Println(c.StateAsString())
 	}
 }
 
+// step executes a single clock cycle. If it runs into a read cycle while RDY is low, it
+// sets the stunned flag and leaves all other state untouched, so that it can be repeated.
+func (c *CPU) step() {
+	// In the middle of an instruction?
+	if c.instruction != nil && c.microPc < len(c.instruction.Microcode) {
+		c.instruction.Microcode[c.microPc]()
+		if !c.stunned {
+			c.microPc++
+		}
+		return
+	}
+
+	// About to load a new instruction. Did we see an interrupt in time?
+	age := 1
+	if c.branchDelay {
+		age = 2
+	}
+	if c.nmiHistory[age] || c.irqHistory[age] {
+		c.readByte(c.pc) // The opcode is fetched and discarded
+		if c.stunned {
+			return
+		}
+		if c.nmiHistory[age] {
+			c.acknowledgeNMI()
+			c.vector = NMI_VEC
+			c.instruction = &c.nmiPI
+		} else {
+			c.vector = IRQ_VEC
+			c.instruction = &c.irqPI
+		}
+	} else {
+		c.fetchOpcode()
+		if c.stunned {
+			return
+		}
+		c.vector = IRQ_VEC // In case it's a BRK
+	}
+	c.branchDelay = false
+	c.microPc = 0
+}
+
+func (c *CPU) acknowledgeNMI() {
+	c.nmiPending = false
+	c.nmiHistory = [3]bool{}
+}
+
+// PC returns the program counter
+func (c *CPU) PC() uint16 {
+	return c.pc
+}
+
 func (c *CPU) SetPC(pc uint16) {
 	c.pc = pc
+	c.instruction = nil // Abandon whatever we were doing
 	c.microPc = 0
 }
 
@@ -612,6 +624,7 @@ func (c *CPU) readByte(addr uint16) uint8 {
 	if !c.bus.RDY.Get() {
 		c.stunned = true
 		c.bus.CPUReleaseBus() // Allow DMA
+		return 0              // Don't touch the bus. The read may have side effects
 	}
 	return c.bus.ReadByte(addr)
 }
@@ -658,7 +671,63 @@ func (c *CPU) fetchHighAndJump() {
 	c.pc = c.operand
 }
 
-func (c *CPU) jump() {
+// skipByte reads and discards the byte following the opcode
+func (c *CPU) skipByte() {
+	c.readByte(c.pc)
+	if c.stunned {
+		return
+	}
+	c.pc++
+}
+
+// dummyRead reads from an indexed address before the carry has been added to the high byte
+func (c *CPU) dummyRead() {
+	c.readByte(c.badAddress)
+}
+
+// readStack is the dummy stack access done while the stack pointer is being adjusted
+func (c *CPU) readStack() {
+	c.readByte(uint16(c.sp) + 0x0100)
+}
+
+// implied wraps an operation working on registers only. The second cycle of such an
+// instruction reads the next byte from memory and is thus affected by RDY.
+func (c *CPU) implied(op func()) []func() {
+	return []func(){func() {
+		c.readByte(c.pc)
+		if c.stunned {
+			return
+		}
+		op()
+	}}
+}
+
+func (c *CPU) fetchVectorByte(offset uint16) {
+	t := c.readByte(c.vector + offset)
+	if c.stunned {
+		return
+	}
+	if offset == 0 {
+		c.operand = uint16(t)
+	} else {
+		c.operand |= uint16(t) << 8
+	}
+}
+
+func (c *CPU) fetchVectorLow() {
+	// An NMI arriving during an IRQ or BRK sequence hijacks it
+	if c.nmiHistory[0] && c.bus.RDY.Get() {
+		c.acknowledgeNMI()
+		c.vector = NMI_VEC
+	}
+	c.fetchVectorByte(0)
+}
+
+func (c *CPU) fetchVectorHighAndJump() {
+	c.fetchVectorByte(1)
+	if c.stunned {
+		return
+	}
 	c.pc = c.operand
 }
 
@@ -671,18 +740,11 @@ func (c *CPU) fetchOperandHigh() {
 }
 
 func (c *CPU) fetchAddressLow() {
-	c.address = c.readByte(c.pc)
+	t := c.readByte(c.pc)
 	if c.stunned {
 		return
 	}
-	c.pc++
-}
-
-func (c *CPU) fetchAddressHigh() {
-	c.address = c.readByte(c.pc)
-	if c.stunned {
-		return
-	}
+	c.address = t
 	c.pc++
 }
 
@@ -711,26 +773,42 @@ func (c *CPU) loadPCHigh() {
 	}
 }
 
-func (c *CPU) fetchOperandHighAndAdd(reg *uint8) {
+func (c *CPU) fetchOperandHighAndAdd(reg uint8, skip bool) {
 	t := uint16(c.readByte(c.pc))
 	if c.stunned {
 		return
 	}
 	c.operand |= t << 8
 	c.pc++
-	op := c.operand + uint16(*reg)
-	if t&0xff00 == c.operand&0xff00 {
-		c.microPc++ // Skip extra clock cycle if it didn't cross page boundaries
+	c.indexOperand(reg, skip)
+}
+
+// indexOperand adds an index to the operand address. If allowed, the cycle needed to adjust
+// the high byte is skipped when no page boundary was crossed.
+func (c *CPU) indexOperand(index uint8, skip bool) {
+	base := c.operand
+	c.operand = base + uint16(index)
+	c.badAddress = base&0xff00 | c.operand&0x00ff
+	c.baseHigh = uint8(base >> 8)
+	if skip && c.badAddress == c.operand {
+		c.microPc++
 	}
-	c.operand = op
 }
 
 func (c *CPU) fetchOperandHighAndAddX() {
-	c.fetchOperandHighAndAdd(&c.x)
+	c.fetchOperandHighAndAdd(c.x, true)
+}
+
+func (c *CPU) fetchOperandHighAndAddXNoSkip() {
+	c.fetchOperandHighAndAdd(c.x, false)
 }
 
 func (c *CPU) fetchOperandHighAndAddY() {
-	c.fetchOperandHighAndAdd(&c.y)
+	c.fetchOperandHighAndAdd(c.y, true)
+}
+
+func (c *CPU) fetchOperandHighAndAddYNoSkip() {
+	c.fetchOperandHighAndAdd(c.y, false)
 }
 
 func (c *CPU) loadRegister(reg *uint8) {
@@ -773,20 +851,23 @@ func (c *CPU) fetchIndirectHigh() {
 }
 
 func (c *CPU) fetchIndirectHighAndAddY() {
-	t := uint16(c.readByte(uint16(c.address + 1)))
+	c.fetchIndirectHigh()
 	if c.stunned {
 		return
 	}
-	c.operand |= t << 8
-	op := c.operand + uint16(c.y)
-	if t&0xf0 == c.operand&0xf0 {
-		c.microPc++ // Skip extra clock cycle
+	c.indexOperand(c.y, true)
+}
+
+func (c *CPU) fetchIndirectHighAndAddYNoSkip() {
+	c.fetchIndirectHigh()
+	if c.stunned {
+		return
 	}
-	c.operand = op
+	c.indexOperand(c.y, false)
 }
 
 func (c *CPU) branchIf(mask, wanted uint8) {
-	t := uint16(c.readByte(c.pc)) // TODO: This feels weird. Should we really load this before we know if we take the branch?
+	t := uint16(c.readByte(c.pc)) // The real CPU also reads the offset before deciding
 	if c.stunned {
 		return
 	}
@@ -798,15 +879,16 @@ func (c *CPU) branchIf(mask, wanted uint8) {
 }
 
 func (c *CPU) doBranch() {
-	oldPc := c.pc
-	if c.operand >= 0x80 {
-		c.pc -= uint16(^uint8(c.operand) + 1) // 2s complement
-	} else {
-		c.pc += c.operand
+	c.readByte(c.pc)
+	if c.stunned {
+		return
 	}
+	oldPc := c.pc
+	c.pc += uint16(int8(c.operand))
 	if oldPc&0xff00 == c.pc&0xff00 {
 		// Same page. Skip extra cycle
 		c.microPc++
+		c.branchDelay = true
 	}
 }
 
@@ -825,11 +907,11 @@ func (c *CPU) pull() uint8 {
 }
 
 func (c *CPU) pushReturnAddressLow() {
-	c.push(uint8((c.pc - 1) & 0xff))
+	c.push(uint8(c.pc & 0xff)) // PC points to the last byte of the JSR here
 }
 
 func (c *CPU) pushReturnAddressHigh() {
-	c.push(uint8((c.pc - 1) >> 8))
+	c.push(uint8(c.pc >> 8))
 }
 
 func (c *CPU) pushInterruptReturnAddressLow() {
@@ -840,27 +922,17 @@ func (c *CPU) pushInterruptReturnAddressHigh() {
 	c.push(uint8(c.pc >> 8))
 }
 
-func (c *CPU) restoreCPUState() {
-	if c.inNMI {
-		c.inNMI = false
-	} else if c.inIRQ {
-		// Notice the "else" here! We clear the flag if the NMI flag
-		// is cleared, since we might have been interrupted by an NMI
-		// while servicing an IRQ.
-		c.inIRQ = false
-	}
-}
-
 func (c *CPU) incPc() {
-	c.pc++
+	c.skipByte()
 }
 
-func (c *CPU) pullOperandHigh() {
+func (c *CPU) pullOperandHighAndJump() {
 	t := uint16(c.pull())
 	if c.stunned {
 		return
 	}
 	c.operand |= t << 8
+	c.pc = c.operand
 }
 
 func (c *CPU) pullOperandLow() {
@@ -1065,7 +1137,9 @@ func (c *CPU) plp() {
 	c.flags = t & ^(FLAG_B | FLAG_U)
 }
 
+// nop is a cycle doing nothing useful. The CPU can't leave the bus alone, so it reads the next byte.
 func (c *CPU) nop() {
+	c.readByte(c.pc)
 }
 
 func (c *CPU) updateNZ(b uint8) {
@@ -1360,22 +1434,26 @@ func (c *CPU) subtract(addend uint8) {
 }
 
 func (c *CPU) addXToLowOperand() {
+	c.readByte(c.operand) // Dummy read while adding the index
+	if c.stunned {
+		return
+	}
 	c.operand = uint16(uint8(c.operand&0xff) + c.x)
 }
 
 func (c *CPU) addYToLowOperand() {
+	c.readByte(c.operand) // Dummy read while adding the index
+	if c.stunned {
+		return
+	}
 	c.operand = uint16(uint8(c.operand&0xff) + c.y)
 }
 
-func (c *CPU) addXToOperand() {
-	c.operand = c.operand + uint16(c.x)
-}
-
-func (c *CPU) addYToOperand() {
-	c.operand = c.operand + uint16(c.y)
-}
-
 func (c *CPU) addXToAddress() {
+	c.readByte(uint16(c.address)) // Dummy read while adding the index
+	if c.stunned {
+		return
+	}
 	c.address += c.x
 }
 

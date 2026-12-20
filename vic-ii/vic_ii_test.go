@@ -37,12 +37,16 @@ func TestVicII_Registers(t *testing.T) {
 			mask = 0
 		case REG_LPX:
 			mask = 0
+		case REG_CTRL1:
+			mask = 0x7f // Bit 7 reads the raster line, not the compare value
+		case REG_RASTER_CNT:
+			mask = 0x00 // Same here
 		case REG_CTRL2:
 			mask = 0x1f
 		case REG_MEMPTR:
 			mask = 0xfe
 		case REG_IRQ:
-			mask = 0x0f // TODO: Check the IRQ bit separately
+			mask = 0x00 // See TestInterruptRegister
 		case REG_IRQ_ENABLE:
 			mask = 0x0f
 		case REG_DATA_COLL:
@@ -72,7 +76,13 @@ func TestInterruptRegister(t *testing.T) {
 	v := VicII{}
 	v.Init(&core.Bus{}, nil, core.MakeRAM(1024), nil, PALDimensions)
 	for i := 0; i < 16; i++ {
-		v.WriteByte(REG_IRQ, uint8(i))
+		// Trigger some interrupts and check that they can be read back. Bit 7 reflects the IRQ pin.
+		v.WriteByte(REG_IRQ_ENABLE, 0x0f)
+		v.irqRaster = i&IRQ_RASTER != 0
+		v.irqSpriteBg = i&IRQ_SPRITE_BG_COLL != 0
+		v.irqSpriteSprite = i&IRQ_SPRITE_SPRITE_COLL != 0
+		v.irqLp = i&IRQ_LP != 0
+		require.Equal(t, uint8(i), v.ReadByte(REG_IRQ)&0x0f)
 		if i == 0 {
 			require.Equalf(t, uint8(0), v.ReadByte(REG_IRQ) & 0x80, "IRQ flag should be cleared for 0x%02x", i)
 		} else {
@@ -98,6 +108,14 @@ func TestInterruptRegister(t *testing.T) {
 		} else {
 			require.False(t, v.irqRaster, "IRQ_RASTER should be cleared")
 		}
+
+		// Nothing enabled: Still latched, but no interrupt
+		v.WriteByte(REG_IRQ_ENABLE, 0)
+		require.Equal(t, uint8(i), v.ReadByte(REG_IRQ)&0x8f)
+
+		// Writing ones clears
+		v.WriteByte(REG_IRQ, IRQ_RASTER|IRQ_LP)
+		require.Equal(t, uint8(i)&(IRQ_SPRITE_BG_COLL|IRQ_SPRITE_SPRITE_COLL), v.ReadByte(REG_IRQ)&0x0f)
 	}
 }
 

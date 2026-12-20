@@ -21,534 +21,388 @@
 
 package vic_ii
 
+// Cycles are numbered 1-63 within a line as in vic-ii.txt. The cycle counter of the frame runs
+// from 0, where 0 corresponds to cycle 63 of the last line of the previous frame.
+//
+// Each cycle is processed in this order:
+//
+//  Phase 1: - g-access, p-access or the middle s-access, using the state left by the last cycle
+//           - Counters, flip-flops, bad line detection, interrupts and BA
+//           - c-access. (Really done in phase 2, but nothing can change its outcome after this)
+//           - The CPU does its bus access
+//  Phase 2: - First or last s-access
+//           - Eight pixels are drawn
+//
+// Since the CPU access comes after the VIC logic, a register written in cycle n affects the logic
+// in cycle n+1, but may affect pixels drawn in cycle n.
+
+const (
+	firstDMALine = 0x30 // First line that can be a bad line
+	lastDMALine  = 0xf7 // Last line that can be a bad line
+
+	// BA goes low three cycles before the bus is needed
+	baLeadTime = 3
+)
+
+// The sprites needing BA to be low for each cycle: From three cycles before the p-access until
+// the end of the last s-access, one cycle after the p-access.
+var spriteBAMask = func() (mask [PalCyclesPerLine + 1]uint8) {
+	for localCycle := uint16(0); localCycle < PalCyclesPerLine; localCycle++ {
+		if sprite, pCycle := getSpriteForCycle(localCycle); pCycle {
+			for offset := 0; offset < baLeadTime+2; offset++ {
+				c := (int(localCycle) - baLeadTime + offset + PalCyclesPerLine) % PalCyclesPerLine
+				mask[docCycle(uint16(c))] |= 1 << sprite
+			}
+		}
+	}
+	return
+}()
+
+// docCycle converts a zero-based cycle to the numbering used in vic-ii.txt
+func docCycle(localCycle uint16) uint16 {
+	if localCycle == 0 {
+		return PalCyclesPerLine
+	}
+	return localCycle
+}
+
 func (v *VicII) Clock() {
 	localCycle := v.cycle % v.dimensions.CyclesPerLine
-
-	if v.clockPhase2 {
+	if !v.clockPhase2 {
+		// ******** CLOCK PHASE 1 ********
+		v.phase1Access(localCycle)
+		v.updateState(docCycle(localCycle))
+		if v.cpuBus != nil {
+			v.cpuBus.ClockPh1()
+		}
+	} else {
+		// ******** CLOCK PHASE 2 ********
 		if v.cycle == 0 {
 			v.screen.Flip()
 		}
-		// ******** CLOCK PHASE 2 ********
-
-		if localCycle >= PalFirstVisibleCycle && localCycle <= PalLastVisibleCycle &&
-			v.rasterLine >= PalFirstVisibleLine && v.rasterLine <= PalLastVisibleLine {
-			v.renderCycle()
+		if v.cpuBus != nil {
+			v.cpuBus.ClockPh2()
 		}
-
-		// Perform c-access on bad lines
-		if v.badLine && localCycle >= 15 && localCycle <= 54 {
-			v.cAccess()
+		if sprite, pCycle := getSpriteForCycle(localCycle); sprite != 0xff {
+			if pCycle {
+				v.sAccess(sprite, 0)
+			} else {
+				v.sAccess(sprite, 2)
+			}
 		}
-		v.cpuBus.ClockPh2()
-
-		// Perform s-access if sprites are enabled
-		sprite, _ := getSpriteForCycle(localCycle)
-		if sprite != 0x0ff {
-			v.sAccess(sprite)
-		}
+		v.renderCycle(localCycle)
 
 		// Move to next cycle
 		v.cycle++
 		if v.cycle >= v.dimensions.Cycles {
 			v.cycle = 0
-			v.skipFrame = true // Skip unless DEN is set at line 48
 		}
-	} else {
-		// ******** CLOCK PHASE 1 ********
-		if v.cycle == 0 {
-			v.vcBase = 0 // vic-ii.txt: 3.7.2.2
-			v.badLine = false
-			v.rasterLine = 0
-		}
-
-		switch localCycle {
-		case 0:
-			if v.cycle > 0 {
-				v.rasterLine++
-				v.rasterInterrupt()
-			}
-		case 1:
-			if v.cycle == 0 {
-				v.rasterLine = 0
-				v.rasterInterrupt()
-			}
-		}
-
-		// Handle sprite access if we're in the right part of the line.
-		sprite, pCycle := getSpriteForCycle(localCycle)
-		if sprite != 0xff {
-			if pCycle {
-				v.pAccess(sprite)
-			} else {
-				v.sAccess(sprite)
-			}
-		}
-
-		// Are we three cycles away from a sprite with DMA enabled?
-		// Then we need to lower the RDY line to stun the CPU while
-		// we do phase 2 accesses to get the sprite data. The
-		// RDY line will be raised at the end of the last S-access.
-		if v.spriteWillNeedBus(localCycle) {
-			v.bus.RDY.PullDown()
-		}
-
-		// Handle visible stuff
-		contentBottom := v.dimensions.ContentBottom24Lines
-		if v.line25 {
-			contentBottom = v.dimensions.ContentBottom25Lines
-		}
-		if v.rasterLine >= 48 && v.rasterLine <= contentBottom {
-			if v.rasterLine == 48 && v.enable {
-				v.skipFrame = false
-			}
-			switch localCycle {
-			case 14:
-				v.vc = v.vcBase // vic-ii.txt: 3.7.2.2
-				v.vmli = 0
-				if v.badLine {
-					v.rc = 0
-				}
-			case 15:
-				// In the first phase of cycle 15, it is checked if the expansion flip flop
-				// is set. If so, MCBASE is incremented by 2.
-				for i := range v.sprites {
-					if v.sprites[i].expandYFF {
-						v.sprites[i].mcBase += 2
-					}
-				}
-			case 16:
-				v.displayState = true
-
-				// In the first phase of cycle 16, it is checked if the expansion flip flop
-				// is set. If so, MCBASE is incremented by 1. After that, the VIC checks if
-				// MCBASE is equal to 63 and turns of the DMA and the display of the sprite
-				// if it is.
-				for i := range v.sprites {
-					s := &v.sprites[i]
-					if s.expandYFF {
-						s.mcBase = (s.mcBase + 1) & 0x3f
-						if s.mcBase == 0x3f {
-							s.dma = false
-						}
-					}
-				}
-			case 55:
-				// Bad lines always end here regardless of how they started
-				if v.badLine {
-					v.badLine = false
-					v.bus.RDY.Release()
-				}
-				v.checkSpriteAndInit(true)
-			case 56:
-				v.checkSpriteAndInit(false)
-			case 58:
-				if v.rc == 0x07 {
-					v.rc = 0 // vic-ii.txt: 3.7.2.5
-					v.vcBase = v.vc
-					v.displayState = false
-				}
-
-				/* 4. In the first phase of cycle 58, the MC of every sprite is loaded from
-				   its belonging MCBASE (MCBASE->MC) and it is checked if the DMA for the
-				   sprite is turned on and the Y coordinate of the sprite matches the lower
-				   8 bits of RASTER. If this is the case, the display of the sprite is
-				   turned on.
-				*/
-				for i := range v.sprites {
-					s := &v.sprites[i]
-					s.mc = s.mcBase
-					if s.dma {
-						s.displayEnabled = true
-					}
-				}
-			case 59:
-				if v.displayState {
-					v.rc = (v.rc + 1) & 0x07
-				}
-			}
-
-			// Misc stuff that's better handled outside the switch
-			if localCycle >= 16 && localCycle < 56 {
-				v.gAccess()
-			}
-			if localCycle >= 12 && localCycle <= 54 {
-				if !v.skipFrame && v.rasterLine&0x07 == v.scrollY {
-					if !v.badLine {
-						// Flipping from normal to bad
-						v.badLine = true
-						v.bus.RDY.PullDown()
-					}
-				} else {
-					// Flipping from bad to normal
-					if v.badLine {
-						v.badLine = false
-						v.bus.RDY.Release()
-					}
-				}
-			}
-		}
-		v.cpuBus.ClockPh1()
 	}
 	v.clockPhase2 = !v.clockPhase2
 }
 
-func (v *VicII) cAccess() {
-	ch := v.bus.ReadByte(v.screenMemPtr | v.vc)
-	col := v.colorRam.ReadByte(v.vc)
-	if v.bitmapMode {
-		v.cBuf[v.vmli] = uint16(ch)
-	} else {
-		v.cBuf[v.vmli] = uint16(col)<<8 | uint16(ch)
+// phase1Access performs the memory accesses that never disturb the CPU
+func (v *VicII) phase1Access(localCycle uint16) {
+	v.gfxPipe = v.gfxFetched
+	v.gfxFetched.data = 0
+	if localCycle >= 16 && localCycle <= 55 {
+		v.gAccess()
+	} else if sprite, pCycle := getSpriteForCycle(localCycle); sprite != 0xff {
+		if pCycle {
+			v.pAccess(sprite)
+		} else {
+			v.sAccess(sprite, 1)
+		}
+	}
+	v.lastBitmapMode = v.bitmapMode
+}
+
+func (v *VicII) updateState(cycle uint16) {
+	v.updateRasterLine(cycle)
+	v.updateVerticalBorder(cycle)
+	v.updateSprites(cycle)
+	v.updateGraphics(cycle)
+
+	// Does anyone need the bus in phase 2?
+	needBus := v.badLine && cycle >= 15-baLeadTime && cycle <= 54
+	if mask := spriteBAMask[cycle]; mask != 0 && !needBus {
+		for i := range v.sprites {
+			if v.sprites[i].dma && mask&(1<<uint(i)) != 0 {
+				needBus = true
+				break
+			}
+		}
+	}
+	v.setBA(needBus)
+
+	if v.badLine && cycle >= 15 && cycle <= 54 {
+		v.cAccess()
 	}
 }
 
-func (v *VicII) gAccess() {
-	basePtr := v.charSetPtr
-	var addr uint16
-	if v.bitmapMode {
-		basePtr &= 0x2000
-		addr = basePtr + v.rc + v.vc<<3
-	} else {
-		mask := uint16(0xff)
-		if v.extendedClr {
-			mask = 0x3f
+func (v *VicII) updateRasterLine(cycle uint16) {
+	// vic-ii.txt: 3.6.3. RASTER changes in cycle 1, except on line 0 where it happens in cycle 2
+	switch cycle {
+	case 1:
+		// DEN may have been set as late as in the last cycle of line $30
+		v.checkBadLinesAllowed()
+		if v.rasterLine == lastDMALine {
+			v.badLinesAllowed = false
 		}
-		addr = basePtr + ((v.cBuf[v.vmli]&mask)<<3 | v.rc) // TODO: Wild poking to the VIC can make vmli out of range
+		v.badLine = false
+		if line := v.cycle / v.dimensions.CyclesPerLine; line > 0 {
+			v.rasterLine = line
+		}
+	case 2:
+		if v.cycle < v.dimensions.CyclesPerLine {
+			v.rasterLine = 0
+			v.badLinesAllowed = false
+			v.vcBase = 0 // vic-ii.txt: 3.7.2.1
+			v.vc = 0
+		}
 	}
-	v.gBuf[v.vmli] = v.bus.ReadByte(addr)
 
-	// Increment counters and make sure they stay within 6 and 10 bits boundary respectively
-	v.vmli = (v.vmli + 1) & 0x003f
-	v.vc = (v.vc + 1) & 0x03ff
+	// The interrupt triggers when the comparison goes from false to true. That's normally at the
+	// beginning of a line, but could also be caused by writing to the compare register.
+	match := v.rasterLine == v.rasterLineTrigger
+	if match && !v.rasterMatch {
+		v.irqRaster = true
+		v.updateIRQ()
+	}
+	v.rasterMatch = match
+}
+
+func (v *VicII) checkBadLinesAllowed() {
+	if v.rasterLine == firstDMALine && v.enable {
+		v.badLinesAllowed = true
+	}
+}
+
+func (v *VicII) updateVerticalBorder(cycle uint16) {
+	top := v.dimensions.ContentTop24Lines
+	if v.line25 {
+		top = v.dimensions.ContentTop25Lines
+	}
+	if v.rasterLine == top && v.enable {
+		v.vBorderFF = false
+		v.vBorderPending = false
+	}
+	v.checkBottomBorder()
+	if cycle == 1 {
+		v.vBorderFF = v.vBorderPending
+	}
+}
+
+// checkBottomBorder detects the start of the lower border. It doesn't take effect until the
+// next line starts or the left edge of the window is reached.
+func (v *VicII) checkBottomBorder() {
+	bottom := v.dimensions.ContentBottom24Lines
+	if v.line25 {
+		bottom = v.dimensions.ContentBottom25Lines
+	}
+	if v.rasterLine == bottom {
+		v.vBorderPending = true
+	}
+}
+
+// vic-ii.txt: 3.8.1
+func (v *VicII) updateSprites(cycle uint16) {
+	switch cycle {
+	case 16:
+		for i := range v.sprites {
+			s := &v.sprites[i]
+			if s.expandYFF {
+				s.mcBase = s.mc
+				if s.mcBase == 0x3f {
+					s.dma = false
+				}
+			}
+		}
+	case 55, 56:
+		for i := range v.sprites {
+			s := &v.sprites[i]
+			if s.enabled && s.y == uint8(v.rasterLine) && !s.dma {
+				s.dma = true
+				s.mcBase = 0
+				s.expandYFF = true // Inverted below if the sprite is expanded
+			}
+			if cycle == 56 && s.dma && s.expandedY {
+				s.expandYFF = !s.expandYFF
+			}
+		}
+	case 58:
+		for i := range v.sprites {
+			s := &v.sprites[i]
+			s.mc = s.mcBase
+			if !s.dma {
+				s.displayEnabled = false
+			} else if s.enabled && s.y == uint8(v.rasterLine) {
+				s.displayEnabled = true
+			}
+		}
+	}
+}
+
+// vic-ii.txt: 3.5 and 3.7.2
+func (v *VicII) updateGraphics(cycle uint16) {
+	v.checkBadLinesAllowed()
+	if v.badLinesAllowed {
+		v.badLine = v.rasterLine&0x07 == v.scrollY
+		if v.badLine {
+			v.displayState = true
+		}
+	}
+	switch cycle {
+	case 14:
+		v.vc = v.vcBase
+		v.vmli = 0
+		if v.badLine {
+			v.rc = 0
+		}
+	case 58:
+		if v.rc == 7 {
+			v.vcBase = v.vc
+			v.displayState = v.badLine
+		}
+		if v.displayState {
+			v.rc = (v.rc + 1) & 0x07
+		}
+	}
+}
+
+// setBA controls the BA output, which is connected to RDY on the CPU
+func (v *VicII) setBA(low bool) {
+	if !low {
+		v.baCountdown = baLeadTime
+	} else if v.baLow && v.baCountdown > 0 {
+		v.baCountdown--
+	}
+	if low == v.baLow {
+		return
+	}
+	v.baLow = low
+	if v.cpuBus == nil {
+		return
+	}
+	if low {
+		v.cpuBus.RDY.PullDown()
+	} else {
+		v.cpuBus.RDY.Release()
+	}
+}
+
+// ownsPhase2 returns true if BA has been low long enough for the VIC to take over the bus
+func (v *VicII) ownsPhase2() bool {
+	return v.baCountdown == 0
+}
+
+// updateIRQ makes the IRQ output reflect the interrupt latch and enable registers
+func (v *VicII) updateIRQ() {
+	active := v.irqActive()
+	if active == v.irqLow {
+		return
+	}
+	v.irqLow = active
+	if v.cpuBus == nil {
+		return
+	}
+	if active {
+		v.cpuBus.NotIRQ.PullDown()
+	} else {
+		v.cpuBus.NotIRQ.Release()
+	}
+}
+
+func (v *VicII) irqActive() bool {
+	return v.irqRaster && v.irqRasterEnabled ||
+		v.irqSpriteBg && v.irqSpriteBgEnabled ||
+		v.irqSpriteSprite && v.irqSpriteSpriteEnabled ||
+		v.irqLp && v.irqLpEnabled
+}
+
+// readMem reads from the 16K bank currently visible to the VIC
+func (v *VicII) readMem(addr uint16) uint8 {
+	return v.bus.ReadByte(v.bank | addr)
+}
+
+func (v *VicII) cAccess() {
+	if !v.ownsPhase2() {
+		// The CPU still has the bus. See vic-ii.txt: 3.14.6
+		col := uint8(0x0f)
+		if v.CPUDataBus != nil {
+			col = v.CPUDataBus()
+		}
+		v.cBuf[v.vmli] = uint16(col&0x0f)<<8 | 0xff
+		return
+	}
+	ch := v.readMem(v.screenMemPtr | v.vc)
+	col := v.colorRam.ReadByte(v.vc) & 0x0f
+	v.cBuf[v.vmli] = uint16(col)<<8 | uint16(ch)
+}
+
+func (v *VicII) gAccess() {
+	if !v.displayState {
+		addr := uint16(0x3fff)
+		if v.extendedClr {
+			addr = 0x39ff
+		}
+		v.gfxFetched = graphicsData{data: v.readMem(addr)}
+	} else {
+		cData := v.cBuf[v.vmli]
+		var addr uint16
+		if v.bitmapMode || v.lastBitmapMode {
+			addr = v.charSetPtr&0x2000 | v.vc<<3 | v.rc
+			if v.extendedClr {
+				addr &= 0x39ff
+			}
+		} else {
+			ch := cData & 0xff
+			if v.extendedClr {
+				ch &= 0x3f
+			}
+			addr = v.charSetPtr + (ch<<3 | v.rc)
+		}
+		v.gfxFetched = graphicsData{data: v.readMem(addr), cData: cData}
+
+		// Increment counters and make sure they stay within 6 and 10 bits boundary respectively
+		v.vmli = (v.vmli + 1) & 0x003f
+		v.vc = (v.vc + 1) & 0x03ff
+	}
+	if v.vBorderFF {
+		v.gfxFetched.data = 0 // Only background is shown if the border was opened
+	}
 }
 
 func (v *VicII) pAccess(spriteIndex uint16) {
 	addr := v.screenMemPtr | 0x03f8 | spriteIndex
-	v.sprites[spriteIndex].pointer = uint16(v.bus.ReadByte(addr)) << 6
+	v.sprites[spriteIndex].pointer = uint16(v.readMem(addr)) << 6
 }
 
-func (v *VicII) sAccess(spriteIndex uint16) {
+// sAccess reads one of the three bytes of sprite data. The first and the last one are read in phase 2.
+func (v *VicII) sAccess(spriteIndex uint16, index uint) {
 	s := &v.sprites[spriteIndex]
-	if !s.dma {
-		s.gData[0] = 0
-		s.gData[1] = 0
-		s.gData[2] = 0
-		return
+	data := uint8(0)
+	if s.dma {
+		data = 0xff
+		if index == 1 || v.ownsPhase2() {
+			data = v.readMem(s.pointer | uint16(s.mc))
+		}
+		s.mc = (s.mc + 1) & 0x3f
 	}
-	s.gData[s.sIndex] = v.bus.ReadByte(s.pointer + uint16(s.mc))
-	s.sIndex++
-	s.mc++
-	if s.sIndex > 2 {
-		s.sIndex = 0
-		v.bus.RDY.Release()
-	}
+	shift := 16 - 8*index
+	s.data = s.data&^(0xff<<shift) | uint32(data)<<shift
 }
 
-func (v *VicII) rasterInterrupt() {
-	if !v.irqRaster && v.irqRasterEnabled && v.rasterLine == v.rasterLineTrigger {
-		v.irqRaster = true
-		v.cpuBus.NotIRQ.PullDown()
+// setExpandedY handles writes to $d017. The flip-flop is forced to one as long as the bit is zero.
+func (v *VicII) setExpandedY(s *Sprite, expanded bool) {
+	if s.expandedY && !expanded && !s.expandYFF {
+		if docCycle(v.cycle%v.dimensions.CyclesPerLine) == 15 {
+			// MCBASE is being updated right now and ends up as a mix of the old and new value
+			s.mc = 0x2a&(s.mcBase&s.mc) | 0x15&(s.mcBase|s.mc)
+		}
+		s.expandYFF = true
 	}
-}
-
-func (v *VicII) renderCycle() {
-	var contentLeft uint16
-	var contentRight uint16
-	var contentTop uint16
-	var contentBottom uint16
-	//var scrollOffset uint16
-	if v.col40 {
-		contentLeft = v.dimensions.LeftBorderWidth40Cols
-		contentRight = contentLeft + v.dimensions.ContentWidth40Cols
-	} else {
-		contentLeft = v.dimensions.LeftBorderWidth38Cols
-		contentRight = contentLeft + v.dimensions.ContentWidth38Cols
-	}
-	if v.line25 {
-		contentTop = v.dimensions.ContentTop25Lines
-		contentBottom = v.dimensions.ContentBottom25Lines
-		//scrollOffset = 3
-	} else {
-		contentTop = v.dimensions.ContentTop24Lines
-		contentBottom = v.dimensions.ContentBottom24Lines
-		//scrollOffset = 7
-	}
-
-	localCycle := (v.cycle % v.dimensions.CyclesPerLine) - v.dimensions.FirstVisibleCycle
-	startPixel := localCycle << 3
-
-	lastFgColor := uint8(0)
-	cycleSpriteColl := uint8(0) // Sprite collisions during this cycle
-	cycleBgColl := uint8(0)     // Sprite-bg collisions this cycle
-
-	for pixel := startPixel; pixel < startPixel+8; pixel++ {
-		color := v.borderCol
-
-		// 1. If the X coordinate reaches the right comparison value, the main border
-		//    flip flop is set.
-		// 2. If the Y coordinate reaches the bottom comparison value in cycle 63, the
-		//    vertical border flip flop is set.
-		// 3. If the Y coordinate reaches the top comparison value in cycle 63 and the
-		//    DEN bit in register $d011 is set, the vertical border flip flop is
-		//    reset.
-		// 4. If the X coordinate reaches the left comparison value and the Y
-		//    coordinate reaches the bottom one, the vertical border flip flop is set.
-		// 5. If the X coordinate reaches the left comparison value and the Y
-		//    coordinate reaches the top one and the DEN bit in register $d011 is set,
-		//	  the vertical border flip flop is reset.
-		// 6. If the X coordinate reaches the left comparison value and the vertical
-		//    border flip flop is not set, the main flip flop is reset.
-		if pixel == contentRight {
-			v.hBorderFF = true
-		}
-		if v.rasterLine == contentBottom {
-			v.vBorderFF = true
-		}
-		if v.rasterLine == contentTop {
-			v.vBorderFF = false
-		}
-		if pixel == contentLeft && !v.vBorderFF && v.enable {
-			v.hBorderFF = false
-		}
-		if !v.hBorderFF {
-			// We're in the content area!
-
-			// If we're at an odd pixel and multicolor mode is on, we just need to repeat the last pixel color
-			if v.multiColor && pixel&1 == 1 {
-				color = lastFgColor
-			} else {
-				localPixel := pixel - startPixel
-				if localPixel&0x07 == v.scrollX {
-					dataIdx := v.cycle%v.dimensions.CyclesPerLine - v.dimensions.FirstContentCycle
-					v.cData = v.cBuf[dataIdx]
-					v.sequencer = v.gBuf[dataIdx]
-				}
-				c, lpSprites := v.generateSpriteColor(pixel, false) // Low priority sprites
-				if lpSprites != 0 {
-					color = c
-				}
-				graphics := false
-				if v.bitmapMode {
-					c, graphics = v.generateBitmapColor()
-				} else {
-					c, graphics = v.generateTextColor()
-				}
-				// Draw graphics background if an only if no low priority sprite was drawn.
-				// In other words, screen background will have the lowest priority.
-				if graphics || !(lpSprites != 0) {
-					color = c
-				}
-				c, hpSprites := v.generateSpriteColor(pixel, true) // High priority sprites
-				if hpSprites != 0 {
-					color = c
-				}
-				lastFgColor = color
-
-				// Update collision accumulators
-				allSprites := lpSprites | hpSprites
-				if graphics {
-					cycleBgColl |= allSprites
-				}
-				// If zero or one bits are set, there were no collisions. Otherwise, all sprites that were
-				// drawn collided. Use a single round of Kernighan's algorithm to check.
-				if allSprites != 0 && allSprites&(allSprites-1) != 0 {
-					cycleSpriteColl |= allSprites
-				}
-			}
-		}
-		v.screen.SetPixel(pixel, v.rasterLine-v.dimensions.FirstVisibleLine, C64Colors[color&0x0f])
-		v.sequencer <<= 1
-	}
-	// New collisions during this cycle? Fire interrupt if enabled!
-	if v.spriteSpriteColl == 0 && cycleSpriteColl != 0 {
-		v.irqSpriteSprite = true
-		if v.irqSpriteSpriteEnabled {
-			v.bus.NotIRQ.PullDown()
-		}
-	}
-	if v.spriteDataColl == 0 && cycleBgColl != 0 {
-		v.irqSpriteBg = true
-		if v.irqSpriteBgEnabled {
-			v.bus.NotIRQ.PullDown()
-		}
-	}
-
-	v.spriteSpriteColl |= cycleSpriteColl
-	v.spriteDataColl |= cycleBgColl
-}
-
-func (v *VicII) drawBorder(n uint16, segment []uint8) {
-	for i := uint16(0); i < n; i++ {
-		segment[i] = v.borderCol
-		// v.screen.SetPixel(i+x, v.rasterLine-v.dimensions.FirstVisibleLine, C64Colors[v.borderCol&0x0f])
-	}
-}
-
-func (v *VicII) drawBackground(n uint16, segment []uint8) {
-	for i := uint16(0); i < n; i++ {
-		segment[i] = v.backgroundColors[0] & 0x0f
-		// v.screen.SetPixel(i+x, v.rasterLine-v.dimensions.FirstVisibleLine, C64Colors[v.backgroundColors[0]&0x0f])
-	}
-}
-
-func (v *VicII) generateTextColor() (uint8, bool) {
-	fgColor := uint8(v.cData>>8) & 0x0f
-	bgIndex := 0
-	if v.extendedClr {
-		bgIndex = int(v.cData>>6) & 0x03
-	}
-
-	// Multicolor mode
-	if v.multiColor {
-		// N.Bus. This part must only be execute when x is even. Caller is responsible for that.
-		// TODO: Handle illegal modes
-
-		cIndex := v.sequencer & 0xc0 >> 6
-		if cIndex == 0x03 {
-			return fgColor & 0x0f, true
-		} else {
-			// Color 1 is treated as background too. Go figure!
-			return v.backgroundColors[cIndex] & 0x0f, cIndex != 1
-		}
-	} else {
-		if v.sequencer&0x80 != 0 {
-			return fgColor, true
-		} else {
-			return v.backgroundColors[bgIndex], false
-		}
-	}
-}
-
-func (v *VicII) generateBitmapColor() (uint8, bool) {
-	bgColor := uint8(v.cData & 0x0f)
-	fgColor := uint8(v.cData>>4) & 0x0f
-	if v.multiColor {
-		// N.B. This part must only be execute when x is even. Caller is responsible for that.
-		cIndex := v.sequencer & 0xc0 >> 6
-		switch cIndex {
-		case 0:
-			return v.backgroundColors[0], false
-		case 1:
-			return uint8(v.cData>>4) & 0x0f, false // 01 is treated as background
-		case 2:
-			return uint8(v.cData) & 0x0f, true
-		case 3:
-			return uint8(v.cData>>8) & 0x0f, true
-		}
-	} else {
-		if v.sequencer&0x80 != 0 {
-			return fgColor, true
-		} else {
-			return bgColor, false
-		}
-	}
-	return 0, false // This should never happen
-}
-
-func (v *VicII) generateSpriteColor(x uint16, highPriority bool) (uint8, uint8) {
-	color := uint8(0)
-	spritesDrawn := uint8(0)
-	for i := range v.sprites {
-		spritesDrawn <<= 1
-		s := &v.sprites[7-i] // Draw from lowest to highest to respect sprite priority
-		if s.hasPriority != highPriority {
-			continue
-		}
-		// Are we repeating pixels? Just return the previous one!
-		if s.repeatCnt > 0 {
-			s.repeatCnt--
-			color = s.lastColor
-			if s.lastWasDrawn {
-				spritesDrawn |= 0x01
-			}
-			continue
-		}
-
-		// Determine for how many pixels (if any) we should repeat
-		idx := x - s.x
-		r := uint8(1)
-		if s.multicolor {
-			r <<= 1
-		}
-		if s.expandedX {
-			r <<= 1
-			idx >>= 1
-		}
-		s.repeatCnt = r - 1
-		if idx <= 16 && idx&0x07 == 0 {
-			s.sequencer = s.gData[idx>>3]
-		}
-		drawn := false
-		if s.enabled {
-			if s.multicolor {
-				switch (s.sequencer & 0xc0) >> 6 {
-				case 1:
-					color = v.spriteMultiClr0
-					drawn = true
-				case 2:
-					color = s.color
-					drawn = true
-				case 3:
-					color = v.spriteMultiClr1
-					drawn = true
-				}
-				s.sequencer <<= 1 // Advance an extra step since we used up two bits
-			} else {
-				if s.sequencer&0x80 != 0 {
-					color = s.color & 0x0f
-					drawn = true
-				}
-			}
-			if drawn {
-				spritesDrawn |= 0x01
-			}
-			s.lastColor = color
-			s.lastWasDrawn = drawn
-		}
-		s.sequencer <<= 1
-	}
-	return color, spritesDrawn
-}
-
-// 1. The expansion flip flop is set as long as the bit in MxYE in register
-//    $d017 corresponding to the sprite is cleared.
-// 2. If the MxYE bit is set in the first phase of cycle 55, the expansion
-//    flip flop is inverted.
-// 3. In the first phases of cycle 55 and 56, the VIC checks for every sprite
-//    if the corresponding MxE bit in register $d015 is set and the Y
-//    coordinate of the sprite (odd registers $d001-$d00f) match the lower 8
-//    bits of RASTER. If this is the case and the DMA for the sprite is still
-//    off, the DMA is switched on, MCBASE is cleared, and if the MxYE bit is
-//    set the expansion flip flip is reset.
-func (v *VicII) checkSpriteAndInit(first bool) {
-	// TODO: Handle expansion
-	var start int
-	var end int
-	if first { // TODO: This may be backwards. Needs more research
-		start = 3
-		end = 7
-	} else {
-		start = 0
-		end = 2
-	}
-	for i := start; i <= end; i++ {
-		s := &v.sprites[i]
-		if s.expandedY {
-			s.expandYFF = !s.expandYFF
-		}
-		if s.enabled && s.y == uint8(v.rasterLine&0xff) && !s.dma {
-			s.mcBase = 0
-			s.dma = true
-			s.expandYFF = !s.expandedY // If not expanded, flip-flop will remain set forever
-		}
-	}
-}
-
-// Predict whether a sprite will need DMA in three cycles to allow
-// the VIC to pull RDY low.
-func (v *VicII) spriteWillNeedBus(localCycle uint16) bool {
-	sIndex, pCycle := getSpriteForCycle((localCycle - 3) % 63)
-	return sIndex != 0x0ff && pCycle && v.sprites[sIndex].dma
+	s.expandedY = expanded
 }
 
 // Returns the sprite for this cycle (or 0xff if no sprite) and 'true' if this is
@@ -564,20 +418,4 @@ func getSpriteForCycle(localCycle uint16) (uint16, bool) {
 		return (localCycle - 58) / 2, localCycle&1 == 0
 	}
 	return 0xff, false
-}
-
-func min(a uint16, b uint16) uint16 {
-	if a < b {
-		return a
-	} else {
-		return b
-	}
-}
-
-func max(a uint16, b uint16) uint16 {
-	if a > b {
-		return a
-	} else {
-		return b
-	}
 }

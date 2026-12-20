@@ -62,7 +62,8 @@ func TestPort_SetInputs(t *testing.T) {
 			for data := uint8(0);; {
 				p.SetInputs(data)
 				d := p.internalRead()
-				require.Equal(t, pullup & ddr | data & ^ddr, d, "Data mismatch. pu=%02x, ddr=%02x, data=%02x", pullup, ddr, data)
+				// Outputs read back the latch, which is zero here
+				require.Equal(t, data & ^ddr, d, "Data mismatch. pu=%02x, ddr=%02x, data=%02x", pullup, ddr, data)
 				if data == 255 {
 					break
 				}

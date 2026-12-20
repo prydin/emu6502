@@ -112,18 +112,25 @@ type Sprite struct {
 
 	// Internal registers
 	pointer        uint16
-	gData          [3]uint8 // Current graphics data
-	sequencer      uint8    // Shifted graphics data
+	data           uint32 // Data read by the last three s-accesses
 	mc             uint8
-	sIndex         int
 	mcBase         uint8
-	dma            bool  // Will do DMA before/after visible area
-	expandYFF      bool  // Internal Y expansion flip flop
-	repeatCnt      uint8 // Number of times to repeat a pixel due to multicolor and expansion
-	mcFF           bool  // Internal multicolor flip flop
+	dma            bool // Will do DMA before/after visible area
+	expandYFF      bool // Internal Y expansion flip flop
 	displayEnabled bool
-	lastColor      uint8 // Temporary color storage for multicolor sprites
-	lastWasDrawn   bool  // Was the last pixel drawn or transparent?
+
+	// Sprite data sequencer
+	sequencer       uint32 // Shift register
+	pending         bool   // Will be displayed when the X coordinate is reached
+	active          bool   // Currently shifting out data
+	halted          bool   // Paused while data is being loaded
+	pixelBits       uint8  // Bit pattern currently being output
+	expandXFF       bool   // Internal X expansion flip flop
+	mcFF            bool   // Internal multicolor flip flop
+	xLatch          uint16 // Register values as seen by the sequencer
+	expandXLatch    bool
+	multicolorLatch bool
+	priorityLatch   bool
 }
 
 type VicII struct {
@@ -166,14 +173,26 @@ type VicII struct {
 	rc        uint16
 	vcBase    uint16
 	vmli      uint16
-	skipFrame bool
 
 	// Bad line flags
-	badLine bool
+	badLine         bool
+	badLinesAllowed bool // DEN was set on line $30
 
-	// Internal color and character buffers
-	cBuf [40]uint16
-	gBuf [40]uint8
+	// Output pins
+	baLow       bool
+	baCountdown int // Cycles left until we can use the bus in phase 2
+	irqLow      bool
+	rasterMatch bool // Result of last raster line comparison
+
+	// Internal color and character buffer
+	cBuf [64]uint16 // Only 40 entries exist, but the size matches the range of vmli
+
+	// Start address of the 16K bank we're looking at. Controlled by CIA 2.
+	bank uint16
+
+	// CPUDataBus returns what the CPU sees on the data bus. The VIC picks up its lower four bits
+	// when it tries to read color RAM before it owns the bus. Optional.
+	CPUDataBus func() uint8
 
 	// Screen refresh state
 	displayState bool
@@ -181,12 +200,28 @@ type VicII struct {
 	screen       Raster
 
 	// Border flip flops
-	vBorderFF bool
-	hBorderFF bool
+	vBorderFF      bool
+	vBorderPending bool // Bottom reached, but not yet effective
+	hBorderFF      bool
+	borderVisible  bool // hBorderFF as seen by the pixel output
 
 	// Sequencer internal registers
-	sequencer uint8  // Sequencer shift register
-	cData     uint16 // Current c-data
+	sequencer      uint8        // Sequencer shift register
+	cData          uint16       // Current c-data
+	gfxFetched     graphicsData // Fetched in this cycle
+	gfxPipe        graphicsData // Fetched in the last cycle. Next to be loaded into the sequencer
+	pixelBits      uint8        // Bit pattern currently being output
+	mcFF           bool         // Multicolor flip flop
+	scrollXLatch   uint16       // Register values as seen by the sequencer
+	ecmLatch       bool
+	bmmLatch       bool
+	mcmLatch       bool
+	mcmShift       bool
+	lastBitmapMode bool
+
+	// Color register written in this cycle and its old value
+	lateColorReg uint8
+	lateColor    uint8
 }
 
 func (v *VicII) Init(bus *core.Bus, cpuBus *core.Bus, colorRam core.AddressSpace, screen Raster, dimensions ScreenDimensions) {
@@ -207,9 +242,19 @@ func (v *VicII) Init(bus *core.Bus, cpuBus *core.Bus, colorRam core.AddressSpace
 	v.cpuBus = cpuBus
 	v.hBorderFF = true
 	v.vBorderFF = true
+	v.vBorderPending = true
+	v.borderVisible = true
+	v.rasterMatch = true // Don't trigger an interrupt on startup
+	v.lateColorReg = noColorReg
 	for i := range v.sprites {
 		v.sprites[i].expandYFF = true
+		v.sprites[i].hasPriority = true
 	}
+}
+
+// SetBank selects which of the four 16K banks the VIC reads from
+func (v *VicII) SetBank(bank uint8) {
+	v.bank = uint16(bank&0x03) << 14
 }
 
 func (v *VicII) ReadByte(addr uint16) uint8 {
@@ -302,7 +347,7 @@ func (v *VicII) ReadByte(addr uint16) uint8 {
 		if v.irqLp {
 			r |= IRQ_LP
 		}
-		if r != 0 {
+		if v.irqActive() {
 			r |= IRQ_HAPPENED
 		}
 		return r | 0x70
@@ -328,7 +373,7 @@ func (v *VicII) ReadByte(addr uint16) uint8 {
 		r := uint8(0)
 		for i := range v.sprites {
 			r >>= 1
-			if v.sprites[i].hasPriority {
+			if !v.sprites[i].hasPriority {
 				r |= 0x80
 			}
 		}
@@ -360,11 +405,11 @@ func (v *VicII) ReadByte(addr uint16) uint8 {
 		v.spriteDataColl = 0
 		return tmp
 	case REG_BORDER:
-		return v.borderCol
+		return v.borderCol | 0xf0
 	case REG_SPRITE_MC0:
-		return v.spriteMultiClr0
+		return v.spriteMultiClr0 | 0xf0
 	case REG_SPRITE_MC1:
-		return v.spriteMultiClr1
+		return v.spriteMultiClr1 | 0xf0
 	}
 	return 0xff
 }
@@ -373,6 +418,10 @@ func (v *VicII) WriteByte(addr uint16, data uint8) {
 	addr &= 0x003f
 	if addr >= 0x002f {
 		return
+	}
+	if addr >= REG_BORDER {
+		v.lateColorReg = uint8(addr)
+		v.lateColor = v.colorRegister(uint8(addr))
 	}
 	switch {
 	case addr <= REG_M7X && addr&0x01 == 0:
@@ -419,39 +468,22 @@ func (v *VicII) WriteByte(addr uint16, data uint8) {
 			data >>= 1
 		}
 	case REG_MEMPTR:
-		if data&0x0e>>1 == 2 || data&0x0e>>1 == 3 {
-			v.charSetPtr = 0x1000 // TODO: Temporary hack. Fix when banking is implemented
-		} else {
-			v.charSetPtr = uint16(data&0x0e) << 10
-		}
+		v.charSetPtr = uint16(data&0x0e) << 10
 		v.screenMemPtr = uint16(data&0xf0) << 6
 	case REG_IRQ:
-		newRaster := data&IRQ_RASTER != 0
-		if newRaster && v.irqRaster {
-			v.cpuBus.NotIRQ.Release()
-			v.irqRaster = false
-		}
-		newSpritqBg := v.irqSpriteBg && data&IRQ_SPRITE_BG_COLL != 0
-		if newSpritqBg && v.irqSpriteBg {
-			v.cpuBus.NotIRQ.Release()
-			v.irqSpriteBg = false
-		}
-		newSpriteSprite := data&IRQ_SPRITE_SPRITE_COLL != 0
-		if newSpriteSprite && v.irqSpriteSprite {
-			v.cpuBus.NotIRQ.Release()
-			v.irqSpriteBg = false
-		}
-		newLp := data&IRQ_LP != 0
-		if newLp && v.irqLp {
-			v.cpuBus.NotIRQ.Release()
-			v.irqLp = false
-		}
+		// Writing a one clears the corresponding latch
+		v.irqRaster = v.irqRaster && data&IRQ_RASTER == 0
+		v.irqSpriteBg = v.irqSpriteBg && data&IRQ_SPRITE_BG_COLL == 0
+		v.irqSpriteSprite = v.irqSpriteSprite && data&IRQ_SPRITE_SPRITE_COLL == 0
+		v.irqLp = v.irqLp && data&IRQ_LP == 0
+		v.updateIRQ()
 	case REG_IRQ_ENABLE:
 		v.irqRasterEnabled = data&IRQ_RASTER != 0
 		v.irqSpriteBgEnabled = data&IRQ_SPRITE_BG_COLL != 0
 		v.irqSpriteSpriteEnabled = data&IRQ_SPRITE_SPRITE_COLL != 0
 		v.irqLpEnabled = data&IRQ_LP != 0
 		v.irqEnabled = data&IRQ_ENABLED != 0
+		v.updateIRQ()
 	case REG_BORDER:
 		v.borderCol = data
 	case REG_SPRITE_PRIO:
@@ -466,7 +498,7 @@ func (v *VicII) WriteByte(addr uint16, data uint8) {
 		}
 	case REG_MY_EXP:
 		for i := range v.sprites {
-			v.sprites[i].expandedY = data&0x01 != 0
+			v.setExpandedY(&v.sprites[i], data&0x01 != 0)
 			data >>= 1
 		}
 	case REG_SPRITE_MC0:

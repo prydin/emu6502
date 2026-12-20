@@ -21,121 +21,132 @@
 
 package sid
 
-import (
-	"github.com/cnkei/gospline"
+import "math"
+
+// Bits in the mode/volume register
+const (
+	modeLowpass   = 0x10
+	modeBandpass  = 0x20
+	modeHighpass  = 0x40
+	modeVoice3Off = 0x80
 )
 
-// Maximum cutoff frequency is specified as
-// FCmax = 2.6e-5/C = 2.6e-5/2200e-12 = 11818.
+// Filter is the SID's state variable filter along with the mixer and the master volume. It's built
+// from two integrators in a loop, which gives us low pass, band pass and high pass at the same time.
 //
-// Measurements indicate a cutoff frequency range of approximately
-// 220Hz - 18kHz on a MOS6581 fitted with 470pF capacitors. The function
-// mapping FC to cutoff frequency has the shape of the tanh function, with
-// a discontinuity at FCHI = 0x80.
-// In contrast, the MOS8580 almost perfectly corresponds with the
-// specification of a linear mapping from 30Hz to 12kHz.
+//	high = in - low - band/Q,  band = integral of high,  low = integral of band
 //
-// The mappings have been measured by feeding the SID with an external
-// signal since the chip itself is incapable of generating waveforms of
-// higher fundamental frequency than 4kHz. It is best to use the bandpass
-// output at full resonance to pick out the cutoff frequency at any given
-// FC setting.
-//
-// The mapping function is specified with spline interpolation points and
-// the function values are retrieved via table lookup.
-//
-// NB! Cutoff frequency characteristics may vary, we have modeled two
-// particular Commodore 64s.
-
-var f0Points6581X = []float64{
-	0, 0, 128, 256, 384, 512, 640, 768, 832, 896, 960, 992, 1008, 1016, 1023, 1023, 1024,
-	1024, 1032, 1056, 1088, 1120, 1152, 1280, 1408, 1536, 1664, 1792, 1920, 2047, 2047}
-
-var f0Points6581Y = []float64{
-	220, 220, 230, 250, 300, 420, 780, 1600, 2300, 3200, 4300, 5000, 5400, 5700, 6000, 6000,
-	4600, 4600, 4800, 5300, 6000, 6600, 7200, 9500, 12000, 14500, 16000, 17100, 17700, 18000, 18000}
-
-var f0Points8580X = []float64{
-	0, 0, 128, 256, 384, 512, 640, 768, 896, 1024, 1152, 1280, 1408, 1536, 1664, 1792, 1920, 2047, 2047}
-
-var f0Points8580Y = []float64{0, 0, 800, 1600, 2500, 3300, 4100, 4800, 5600, 6500, 7500, 8400, 9200, 9800,
-	10500, 11000, 11700, 12500, 12500}
-
-var curve6581 gospline.Spline
-var curve8580 gospline.Spline
-
+// The integrators are stepped once per clock cycle. That's more than fast enough to keep the filter
+// stable, since the cutoff frequency is never higher than about 2% of the clock frequency.
 type Filter struct {
-	// User accessible filters
-	enabled   bool  // Filter enabled.
-	fc        reg12 // Filter cutoff frequency.
-	res       reg8  // Filter resonance.
-	filt      reg8  // Selects which inputs to route through filter.
-	voice3off bool  // Switch voice 3 off.
-	mode      reg8  // Highpass, bandpass, and lowpass filter modes.
-	vol       reg4  // Master volume
+	fc      reg12 // Cutoff, 11 bits
+	res     uint8 // Resonance, 4 bits
+	routing uint8 // Bits 0-2: Send voice to the filter. Bit 3 is an external input that isn't connected
+	mode    uint8 // Upper four bits of the register
+	volume  float64
 
-	mixerDC soundSample // Mixer DC offset.
+	chipType int
+	step     float64 // Integrator gain per cycle. Depends on cutoff
+	damping  float64 // 1/Q
 
-	// State of filter.
-	vhp soundSample // highpass
-	vbp soundSample // bandpass
-	vlp soundSample // lowpass
-	vnf soundSample // not filtered
-
-	// Cutoff frequency, resonance.
-	w0, w0Ceil1, w0CeilDt soundSample
-	Q1024div              soundSample
-
-	// Cutoff frequency tables.
-	// FC is an 11 bit register.
-	/*sound_sample f0_6581[2048]
-	sound_sample f0_8580[2048]
-	sound_sample* f0
-	fc_point* f0_points
-	int f0_count */
+	low, band float64
 }
 
 func (f *Filter) reset() {
-	// Reset user registers
-	f.fc = 0
-	f.res = 0
-	f.filt = 0
-	f.voice3off = false
-	f.mode = 0
-	f.vol = 0
-
-	// State of filter.
-	f.vhp = 0
-	f.vbp = 0
-	f.vlp = 0
-	f.vnf = 0
-
-	// Initialize filter parameters
-	//f.setW0()
-	//f.setQ()
+	f.low = 0
+	f.band = 0
+	f.routing = 0
+	f.setModeVolume(0)
+	f.setCutoff(0)
+	f.setResonance(0)
 }
 
-/*
-
-func (f *Filter) setW0() {
-	// Multiply with 1.048576 to facilitate division by 1 000 000 by right-
-	// shifting 20 times (2 ^ 20 = 1048576).
-	w0 := soundSample(2 * math.Pi * f0[f.fc] * 1.048576)
-
-	// Limit f0 to 16kHz to keep 1 cycle filter stable.
-	const sound_sample w0_max_1 = static_cast < sound_sample > (2 * pi * 16000 * 1.048576)
-	w0_ceil_1 = w0 <= w0_max_1 ? w0:
-	w0_max_1
-
-	// Limit f0 to 4kHz to keep delta_t cycle filter stable.
-	const sound_sample w0_max_dt = static_cast < sound_sample > (2 * pi * 4000 * 1.048576)
-	w0_ceil_dt = w0 <= w0_max_dt ? w0:
-	w0_max_dt
+func (f *Filter) setChipType(chipType int) {
+	f.chipType = chipType
+	f.setCutoff(f.fc)
 }
 
-func init() {
-	// Pre-calculate smoothed filter curves
-	curve6581 = gospline.NewCubicSpline(f0Points6581X, f0Points6581Y)
-	curve8580 = gospline.NewCubicSpline(f0Points8580X, f0Points8580Y)
+func (f *Filter) setCutoff(fc reg12) {
+	f.fc = fc
+	f.step = 2 * math.Pi * cutoffFrequency(f.chipType, fc) / PalClock
 }
-*/
+
+// setResonance sets Q, which goes from a flat response (0.7) to a moderate peak (1.7)
+func (f *Filter) setResonance(res uint8) {
+	f.res = res
+	f.damping = 1 / (0.707 + float64(res)/15)
+}
+
+func (f *Filter) setModeVolume(data uint8) {
+	f.mode = data & 0xf0
+	f.volume = float64(data&0x0f) / 15
+}
+
+// cutoffFrequency translates a register value to Hz. The 8580 is close to linear. The 6581 is far from
+// it and also varies a lot between individual chips. This S-shaped curve is an approximation of a
+// typical one: Nearly nothing happens in the lower third, followed by a steep rise.
+func cutoffFrequency(chipType int, fc reg12) float64 {
+	x := float64(fc)
+	if chipType == MOS8580 {
+		return 30 + x/2047*(12500-30)
+	}
+	return 220 + 17780*(0.5+0.5*math.Tanh((x-1250)/400))
+}
+
+// mix routes the voices and returns the output of the chip
+func (f *Filter) mix(v1, v2, v3 float64) float64 {
+	var direct, in float64
+	if f.routing&0x01 != 0 {
+		in += v1
+	} else {
+		direct += v1
+	}
+	if f.routing&0x02 != 0 {
+		in += v2
+	} else {
+		direct += v2
+	}
+	if f.routing&0x04 != 0 {
+		in += v3
+	} else if f.mode&modeVoice3Off == 0 { // Only disconnects the direct path
+		direct += v3
+	}
+
+	high := in - f.low - f.band*f.damping
+	f.band += f.step * high
+	f.low += f.step * f.band
+
+	// The real integrators and the summing stage are inverting, so high and low pass end up with
+	// the opposite polarity of the voices that aren't filtered.
+	out := direct
+	if f.mode&modeLowpass != 0 {
+		out -= f.low
+	}
+	if f.mode&modeBandpass != 0 {
+		out += f.band
+	}
+	if f.mode&modeHighpass != 0 {
+		out -= high
+	}
+	return out * f.volume
+}
+
+// outputStage is the simple circuit between the SID and the audio connector. It removes
+// DC and the highest frequencies.
+type outputStage struct {
+	lowStep, highStep float64
+	low, dc           float64
+}
+
+func newOutputStage(clockFreq float64) outputStage {
+	return outputStage{
+		lowStep:  2 * math.Pi * 16000 / clockFreq,
+		highStep: 2 * math.Pi * 16 / clockFreq,
+	}
+}
+
+func (o *outputStage) process(in float64) float64 {
+	o.low += o.lowStep * (in - o.low)
+	o.dc += o.highStep * (o.low - o.dc)
+	return o.low - o.dc
+}

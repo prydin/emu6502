@@ -31,15 +31,12 @@ garbage collection occurs.
 * Boots BASIC without problems and seems to run BASIC programs just fine
 * Correct(?) timing of bad lines etc.
 * Most of VIC-II seems to work (including sprites)
+* SID emulation, 6581 (default) and 8580. Select with `-sid`. Sound output is Windows only. Try `demos/sound.a65`!
 
 ## Left to do
-* Emulate the SID chip
+* Sound output on Linux and Mac
 * More flexible (and usable) keyboard mapping
 * Serial ports
 * Tape emulation
 * Memory image loading and saving
 * NTSC mode
-
-## Known bugs
-* Colors of bitmap graphics seem messed up
-* 38 column mode is broken
