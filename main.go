@@ -28,6 +28,7 @@ import (
 	"github.com/faiface/pixel/pixelgl"
 	"github.com/prydin/emu6502/audio"
 	"github.com/prydin/emu6502/computer"
+	"github.com/prydin/emu6502/disk"
 	"github.com/prydin/emu6502/screen"
 	"github.com/prydin/emu6502/sid"
 	vic_ii "github.com/prydin/emu6502/vic-ii"
@@ -35,6 +36,7 @@ import (
 	"log"
 	"os"
 	"runtime/pprof"
+	"strings"
 	"time"
 )
 
@@ -44,6 +46,23 @@ var sidModel = flag.Int("sid", 6581, "SID model. 6581 or 8580")
 var tapeFile = flag.String("tapefile", "", "tape image to insert (TAP, T64 or PRG), or a folder with images")
 var tapeMode = flag.String("tapemode", "fast", "how to load from tape. \"fast\" is nearly instant, \"native\" is as slow as the real thing")
 var mute = flag.Bool("mute", false, "turn off sound")
+var diskFiles fileList
+
+func init() {
+	flag.Var(&diskFiles, "disk", "disk image (D64) to put in a 1541 drive. Repeat it to give several, then press F12 to change disks")
+}
+
+// fileList is a flag that can be given more than once
+type fileList []string
+
+func (f *fileList) String() string {
+	return strings.Join(*f, ", ")
+}
+
+func (f *fileList) Set(s string) error {
+	*f = append(*f, s)
+	return nil
+}
 
 var PalFPS = 50.125
 var PalFrameTime = time.Duration((1 / PalFPS) * 1e9)
@@ -115,6 +134,21 @@ func main() {
 			}
 		}
 		buttons := tapeButtons{deck: &c64.Tape}
+		drive := diskButton{win: win}
+		if len(diskFiles) > 0 {
+			for _, f := range diskFiles {
+				image, err := disk.Load(f)
+				if err != nil {
+					log.Fatalf("Could not load disk: %s", err)
+				}
+				drive.disks = append(drive.disks, image)
+			}
+			if err := c64.AttachDrive(); err != nil {
+				log.Fatalf("Could not attach the disk drive: %s", err)
+			}
+			drive.c64 = &c64
+			c64.Drive.Insert(drive.disks[0])
+		}
 		var player *audio.Player
 		if !*mute {
 			if player, err = audio.Open(); err != nil {
@@ -146,6 +180,7 @@ func main() {
 				}
 
 				buttons.poll(win)
+				drive.poll()
 
 				// The sound card has its own idea of time. Follow it by changing the pitch by a fraction
 				// of a percent depending on how full the sound buffer is.
@@ -168,6 +203,37 @@ func main() {
 			n++
 		}
 	})
+}
+
+// diskButton changes disks when F12 is pressed and shows the drive's activity light in the title
+type diskButton struct {
+	win     *pixelgl.Window
+	c64     *computer.Commodore64
+	disks   []*disk.D64
+	current int
+	down    bool
+	led     bool
+}
+
+func (b *diskButton) poll() {
+	if b.c64 == nil {
+		return
+	}
+	pressed := b.win.Pressed(pixelgl.KeyF12)
+	if pressed && !b.down && len(b.disks) > 1 {
+		b.current = (b.current + 1) % len(b.disks)
+		b.c64.Drive.Insert(b.disks[b.current])
+		log.Printf("Disk: %s", b.disks[b.current].Name)
+	}
+	b.down = pressed
+	if led := b.c64.Drive.LED(); led != b.led {
+		b.led = led
+		title := "Gommodore64"
+		if led {
+			title += " ●"
+		}
+		b.win.SetTitle(title)
+	}
 }
 
 // tapeButtons lets the user control the tape drive from the keyboard

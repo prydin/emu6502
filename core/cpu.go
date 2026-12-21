@@ -78,7 +78,7 @@ const (
 	INC_ZX = 0xf6
 	INC_AX = 0xfe
 
-	DEC_A  = 0Xce
+	DEC_A  = 0xce
 	DEC_Z  = 0xc6
 	DEC_ZX = 0xd6
 	DEC_AX = 0xde
@@ -254,11 +254,11 @@ type CPU struct {
 	microPc        int           // Microprogram counter
 
 	// Interrupt pseudo instructions
-	irqPI Instruction
-	nmiPI Instruction
+	irqPI  Instruction
+	nmiPI  Instruction
 	vector uint16 // Interrupt vector being fetched
-	brkPI Instruction
-	rstPI Instruction
+	brkPI  Instruction
+	rstPI  Instruction
 
 	// Interrupt polling. The decision to service an interrupt is based on the state of
 	// the interrupt lines (and the I flag) two cycles before the next opcode fetch, so we
@@ -636,6 +636,12 @@ func (c *CPU) ReturnFromSubroutine() {
 // SetFlag sets or clears one of the status flags. Only for use in traps.
 func (c *CPU) SetFlag(flag uint8, value bool) {
 	c.updateFlag(flag, value)
+}
+
+// SetOverflow does what a falling edge on the SO pin does: it sets the overflow flag. The 1541 uses
+// it to signal that a byte has been read from the disk.
+func (c *CPU) SetOverflow() {
+	c.flags |= FLAG_V
 }
 
 // PC returns the program counter

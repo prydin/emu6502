@@ -25,6 +25,7 @@ import (
 	"github.com/prydin/emu6502/charset"
 	"github.com/prydin/emu6502/cia"
 	"github.com/prydin/emu6502/core"
+	"github.com/prydin/emu6502/drive"
 	"github.com/prydin/emu6502/keyboard"
 	"github.com/prydin/emu6502/sid"
 	vic_ii "github.com/prydin/emu6502/vic-ii"
@@ -37,6 +38,8 @@ type Commodore64 struct {
 	Bus      core.Bus
 	Keyboard *keyboard.Keyboard
 	Tape     TapeDeck
+	Serial   drive.SerialBus
+	Drive    *drive.Drive // Nil unless a drive is attached
 }
 
 // romOverRAM is a ROM sharing its addresses with RAM. Only reads see the ROM.
@@ -95,8 +98,23 @@ func (c *Commodore64) Init(screen vic_ii.Raster, dimensions vic_ii.ScreenDimensi
 	cia2.PortA.PullUps = 0xff
 	cia2.PortA.OnOutput = func(pins uint8) {
 		c.Vic.SetBank(^pins & 0x03) // The two lowest bits select the VIC bank, but are inverted
+		// Bits 3-5 pull ATN, CLK and DATA on the serial bus low
+		c.Serial.SetHost(pins&0x08 != 0, pins&0x10 != 0, pins&0x20 != 0)
 	}
+	// CLK and DATA are read on bits 6 and 7
+	c.Serial.OnChange = func(clk, data bool) {
+		in := uint8(0x3f)
+		if clk {
+			in |= 0x40
+		}
+		if data {
+			in |= 0x80
+		}
+		cia2.PortA.SetInputs(in)
+	}
+	c.Serial.Update()
 	c.Bus.ConnectClockablePh1(&cia2)
+	c.Bus.ConnectClockablePh1(&c.Serial) // Must come after the CPU
 
 	c.Sid = sid.New(sid.MOS6581)
 	c.Bus.ConnectClockablePh1(c.Sid)
