@@ -40,8 +40,7 @@ func (t* TestKeyProvider) Pressed(b pixelgl.Button) bool {
 }
 
 func TestKeyboard_ScanAll(t *testing.T) {
-	colBits := []uint8{8, 2, 32, 32, 16}
-	//rowBits := []uint8 { 16, 64, 2, 2, 4}
+	colBits := []uint8{32, 64, 4, 4, 64} // Port B
 	bus := core.Bus{}
 	c := cia.CIA{}
 	c.Init(&bus)
@@ -73,8 +72,8 @@ func TestKeyboard_ScanAll(t *testing.T) {
 }
 
 func TestKeyboard_ScanRow(t *testing.T) {
-	colBits := []uint8{8, 2, 32, 32, 16}
-	//rowBits := []uint8 { 16, 64, 2, 2, 4}
+	colBits := []uint8{32, 64, 4, 4, 64} // Port B
+	rowBits := []uint8{8, 2, 32, 32, 16} // Port A
 	bus := core.Bus{}
 	c := cia.CIA{}
 	c.Init(&bus)
@@ -110,6 +109,7 @@ func TestKeyboard_ScanRow(t *testing.T) {
 			}
 			mask >>= 1
 		}
+		require.Equal(t, rowBits[i], mask, "Keystroke row mismatch")
 		require.Equal(t, colBits[i], key, "Keystroke column mismatch")
 		i++
 	}
